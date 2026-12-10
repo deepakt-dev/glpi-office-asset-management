@@ -1,0 +1,266 @@
+"""Typed domain models and category/spec definitions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+PERIPHERAL_SUBCATEGORIES = [
+    ("monitors", "Monitors"),
+    ("keyboards", "Keyboards"),
+    ("mouse", "Mouse"),
+    ("headsets", "Headsets"),
+    ("speakers", "Speakers"),
+    ("webcams", "Webcams"),
+    ("docking_stations", "Docking Stations"),
+    ("adapters", "Adapters"),
+    ("external_hdds_ssds", "External HDDs / SSDs"),
+    ("pen_drives", "Pen Drives"),
+    ("network_accessories", "Network Accessories"),
+    ("cables", "Cables"),
+    ("other_peripherals", "Other Peripherals"),
+]
+
+OTHER_EQUIPMENT_SUBCATEGORIES = [
+    ("miscellaneous_equipment", "Miscellaneous Equipment"),
+]
+
+COMPUTERS_SUBCATEGORIES = [
+    ("laptops", "Laptops"),
+    ("desktops_cpus", "Desktops / CPUs"),
+]
+
+PRINTING_SCANNING_SUBCATEGORIES = [
+    ("printers", "Printers"),
+    ("scanners", "Scanners"),
+]
+
+NETWORKING_SUBCATEGORIES = [
+    ("network_switches", "Network Switches"),
+    ("routers", "Routers"),
+    ("access_points", "Access Points"),
+    ("network_controllers", "Network Controllers"),
+    ("other_networking", "Other Networking Equipment"),
+]
+
+POWER_EQUIPMENT_SUBCATEGORIES = [
+    ("ups", "UPS"),
+    ("other_power", "Other Power Equipment"),
+]
+
+UNCATEGORIZED_SUBCATEGORIES = [
+    ("uncategorized_review", "Uncategorized / Needs Review"),
+]
+
+SUBCATEGORIES_BY_PARENT: dict[str, list[tuple[str, str]]] = {
+    "computers": COMPUTERS_SUBCATEGORIES,
+    "printing_scanning": PRINTING_SCANNING_SUBCATEGORIES,
+    "peripherals": PERIPHERAL_SUBCATEGORIES,
+    "networking": NETWORKING_SUBCATEGORIES,
+    "power_equipment": POWER_EQUIPMENT_SUBCATEGORIES,
+    "other_equipment": OTHER_EQUIPMENT_SUBCATEGORIES,
+    "uncategorized": UNCATEGORIZED_SUBCATEGORIES,
+}
+
+# Final 7-parent category hierarchy (v3 includes Uncategorized for safe incomplete imports)
+DEFAULT_CATEGORIES = [
+    ("computers", "Computers", 1, 1),
+    ("printing_scanning", "Printing & Scanning", 1, 2),
+    ("peripherals", "Peripherals", 1, 3),
+    ("networking", "Networking Equipment", 1, 4),
+    ("power_equipment", "Power Equipment", 1, 5),
+    ("other_equipment", "Other Equipment", 1, 6),
+    ("uncategorized", "Uncategorized", 1, 7),
+]
+
+COMPLETENESS_STATUSES = (
+    "Complete",
+    "Incomplete",
+    "Needs Review",
+    "Unmatched",
+    "Duplicate Suspected",
+)
+
+# Legacy v1 categories preserved only for v1->v2 migration compatibility
+V1_CATEGORIES = [
+    ("laptops", "Laptops", 0, 1),
+    ("desktop_cpu", "Desktop / CPU", 0, 2),
+    ("printers", "Printers", 0, 3),
+    ("scanners", "Scanners", 0, 4),
+    ("ups", "UPS", 0, 5),
+    ("peripherals", "Peripherals", 1, 6),
+    ("networking", "Networking Equipment", 0, 7),
+    ("other_equipment", "Other Equipment", 1, 8),
+]
+
+DEFAULT_STATUSES = [
+    ("Available", "#16a34a"),
+    ("Assigned", "#2563eb"),
+    ("Under Repair", "#d97706"),
+    ("Retired", "#64748b"),
+    ("Lost", "#dc2626"),
+]
+
+# Category-specific technical specification fields (prevents laptop specs leaking onto printers/UPS)
+CATEGORY_SPEC_FIELDS: dict[str, list[tuple[str, str]]] = {
+    "laptops": [
+        ("processor", "Processor"),
+        ("speed", "Clock Speed"),
+        ("chipset", "Chipset"),
+        ("ram", "RAM"),
+        ("ram_type", "RAM Type"),
+        ("ram_speed", "RAM Speed"),
+        ("ram_slots", "RAM Slots"),
+        ("storage_size", "Storage Size"),
+        ("storage_model", "HDD / SSD Make & Model"),
+        ("dvd_drive", "Optical Drive"),
+        ("operating_system", "Operating System"),
+        ("office_suite", "Office Suite"),
+        ("host_name", "Host Name"),
+        ("ip_address", "IP Address"),
+        ("mac_address", "Ethernet / Wi-Fi MAC"),
+    ],
+    "desktops_cpus": [
+        ("form_factor", "Form Factor (Desktop / AIO)"),
+        ("processor", "Processor"),
+        ("speed", "Clock Speed"),
+        ("chipset", "Chipset"),
+        ("ram", "RAM"),
+        ("ram_type", "RAM Type"),
+        ("ram_speed", "RAM Speed"),
+        ("ram_slots", "RAM Slots"),
+        ("storage_size", "HDD / SSD Size"),
+        ("storage_model", "HDD / SSD Make & Model"),
+        ("cd_drive", "CD / DVD Drive"),
+        ("nic", "NIC"),
+        ("operating_system", "Operating System"),
+        ("office_suite", "Office Suite"),
+        ("host_name", "Host Name"),
+        ("ip_address", "IP Address"),
+        ("mac_address", "MAC Address"),
+    ],
+    "computers": [
+        ("form_factor", "Form Factor (Laptop / Desktop / AIO)"),
+        ("processor", "Processor"),
+        ("speed", "Clock Speed"),
+        ("chipset", "Chipset"),
+        ("ram", "RAM"),
+        ("ram_type", "RAM Type"),
+        ("ram_speed", "RAM Speed"),
+        ("ram_slots", "RAM Slots"),
+        ("storage_size", "Storage Size"),
+        ("storage_model", "HDD / SSD Make & Model"),
+        ("operating_system", "Operating System"),
+        ("office_suite", "Office Suite"),
+        ("host_name", "Host Name"),
+        ("ip_address", "IP Address"),
+        ("mac_address", "MAC Address"),
+    ],
+    "printers": [
+        ("technology", "Print Technology (Laser / Inkjet / Thermal)"),
+        ("toner_model", "Toner / Cartridge Model"),
+        ("ip_address", "Network Printer IP"),
+        ("duplex_network", "Connectivity / Duplex"),
+    ],
+    "scanners": [
+        ("technology", "Scanner Technology (Flatbed / ADF)"),
+        ("connectivity", "Connectivity (USB / Network)"),
+    ],
+    "printing_scanning": [
+        ("technology", "Print / Scan Technology"),
+        ("toner_model", "Toner / Cartridge Model (if Printer)"),
+        ("connectivity", "Connectivity / Network IP"),
+    ],
+    "ups": [
+        ("capacity_va", "Capacity (VA / KVA)"),
+        ("technology", "UPS Topology (Line Interactive / Online)"),
+        ("battery_details", "Battery Details"),
+    ],
+    "other_power": [
+        ("capacity_va", "Capacity (VA / KVA / Watts)"),
+        ("technology", "Power Technology"),
+    ],
+    "power_equipment": [
+        ("capacity_va", "Capacity (VA / KVA)"),
+        ("technology", "Topology / Technology"),
+        ("battery_details", "Battery Details"),
+    ],
+    "peripherals": [
+        ("technology", "Technology / Interface"),
+        ("capacity_or_size", "Size / Screen / Capacity"),
+    ],
+    "networking": [
+        ("device_role", "Role (Switch / Access Point / Router)"),
+        ("ip_address", "Management IP"),
+        ("port_count", "Ports / PoE Info"),
+        ("technology", "Technology / Standard"),
+    ],
+    "other_equipment": [
+        ("technology", "Technology / Type"),
+        ("ip_address", "IP Address (if networked)"),
+    ],
+}
+
+
+@dataclass
+class AssetRecord:
+    """In-memory representation of a database asset row."""
+
+    id: int | None = None
+    asset_tag: str = ""
+    category_id: int = 0
+    subcategory_id: int | None = None
+    manufacturer: str = ""
+    model: str = ""
+    serial_number: str = ""
+    status: str = "Available"
+    department_id: int | None = None
+    location_id: int | None = None
+    assigned_employee_id: int | None = None
+    supplier_id: int | None = None
+    supply_order_no: str = ""
+    purchase_date: str = ""
+    install_date: str = ""
+    purchase_value: float | None = None
+    warranty_start_date: str = ""
+    warranty_expiry_date: str = ""
+    warranty_type: str = ""
+    specs: dict[str, Any] = field(default_factory=dict)
+    remarks: str = ""
+    source_sheet: str = ""
+    source_row: int | None = None
+    is_tag_pending: bool = False
+    completeness_status: str = "Complete"
+
+
+def compute_completeness_status(
+    *,
+    is_tag_pending: bool = False,
+    asset_tag: str = "",
+    serial_number: str = "",
+    manufacturer: str = "",
+    model: str = "",
+    category_slug: str = "",
+    department_present: bool = True,
+    needs_review: bool = False,
+    unmatched: bool = False,
+    duplicate_suspected: bool = False,
+) -> str:
+    """Compute standardized data-completeness status without rejecting valid partial assets."""
+    if duplicate_suspected:
+        return "Duplicate Suspected"
+    if unmatched:
+        return "Unmatched"
+    if needs_review or category_slug == "uncategorized":
+        return "Needs Review"
+    if (
+        is_tag_pending
+        or not asset_tag.strip()
+        or asset_tag.strip().upper().startswith("TMP-")
+        or not serial_number.strip()
+        or not manufacturer.strip()
+        or not model.strip()
+        or not department_present
+    ):
+        return "Incomplete"
+    return "Complete"

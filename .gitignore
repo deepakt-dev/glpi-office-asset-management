@@ -1,0 +1,32 @@
+# Python / Build / Test
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.spec
+.pytest_cache/
+.coverage
+
+# User Data & Organisational Confidential Inventory Files (NEVER commit)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.pdf
+*.zip
+documents/
+backups/
+import_copies/
+reports/
+exports/
+logs/
+*.log
+!tests/fixtures/

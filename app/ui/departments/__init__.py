@@ -1,0 +1,1 @@
+"""Departments & Locations UI views."""
