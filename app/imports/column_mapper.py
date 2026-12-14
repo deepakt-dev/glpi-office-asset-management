@@ -77,8 +77,10 @@ def guess_category_from_sheet(sheet_name: str) -> tuple[str, str]:
         return ("peripherals", "Keyboards")
     if sn in ("mse", "lap mse", "mouse"):
         return ("peripherals", "Mouse")
-    if sn in ("hdd", "ssd"):
-        return ("peripherals", "External HDDs / SSDs")
+    if sn == "hdd":
+        return ("storage_devices", "HDD")
+    if sn == "ssd":
+        return ("storage_devices", "SSD")
     if sn in ("it access.",):
         return ("peripherals", "Other Peripherals")
     if "switch" in sn:
@@ -140,6 +142,11 @@ def guess_column_mapping(headers: list[str], sheet_name: str = "") -> dict[int, 
                 target = "department"
             elif "location" in hl or hl == "floor":
                 target = "location"
+            elif hl in (
+                "employee code", "emp code", "emp. code", "employee id", "emp id",
+                "emp. id", "staff id", "staff code", "personnel number", "personnel no",
+            ):
+                target = "employee_code"
             elif hl in ("user", "user name", "assigned user", "assigned employee", "employee name"):
                 target = "assigned_employee"
             elif hl in ("desig", "designation", "desgination"):

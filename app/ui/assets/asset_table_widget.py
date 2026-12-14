@@ -28,7 +28,9 @@ from app.models.entities import COMPLETENESS_STATUSES
 from app.services.asset_service import AssetService
 from app.ui.assets.asset_detail_dialog import AssetDetailDialog
 from app.ui.assets.asset_form_dialog import AssetFormDialog
-from app.ui.assets.lifecycle_dialogs import AssignTransferDialog, BulkStatusDialog, RepairDialog, ReturnAssetDialog
+from app.ui.assets.lifecycle_dialogs import AssignTransferDialog, BulkStatusDialog, ReturnAssetDialog
+from app.ui.widgets.remark_indicator import get_status_remark_indicator, make_status_remark_dot_icon
+from app.ui.widgets.searchable_combo import AssetSearchEdit
 
 BASE_COLUMNS = [
     ("id", "DB ID", False),
@@ -43,6 +45,7 @@ BASE_COLUMNS = [
     ("department_name", "Department", True),
     ("location_name", "Location", True),
     ("employee_name", "Assigned Employee", True),
+    ("remarks", "Remarks", True),
     ("warranty_expiry_date", "Warranty Expiry", True),
     ("updated_at", "Last Updated", False),
 ]
@@ -95,8 +98,9 @@ class AssetTableView(QWidget):
 
         # Filter bar
         fbar = QHBoxLayout()
-        self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search Asset ID, serial, make, model, employee, dept, location...")
+        self.search_edit = AssetSearchEdit("Search Asset ID, serial, make, model, employee, code, dept, location...")
+        self.search_edit.set_query_fn(self._search_suggestions)
+        self.search_edit.suggestionActivated.connect(self._on_suggestion_selected)
         self.search_edit.textChanged.connect(lambda _: self.refresh())
         fbar.addWidget(self.search_edit, 2)
 
@@ -147,7 +151,6 @@ class AssetTableView(QWidget):
             ("Edit", self._edit_selected, False),
             ("Assign / Transfer", self._assign_selected, False),
             ("Return", self._return_selected, False),
-            ("Log Repair", self._repair_selected, False),
             ("Bulk Status", self._bulk_status, False),
             ("Export CSV", self._export_selected_or_all, False),
             ("Delete", self._delete_selected, True),
@@ -331,7 +334,27 @@ class AssetTableView(QWidget):
         self.table.setRowCount(len(rows))
         for r_idx, row in enumerate(rows):
             for c_idx, (key, _, _) in enumerate(BASE_COLUMNS):
-                item = QTableWidgetItem(str(row.get(key) or ""))
+                raw_val = str(row.get(key) or "")
+                if key == "remarks":
+                    note_txt = raw_val.strip() or str(row.get("first_remark_note") or "").strip()
+                    has_rem = bool(note_txt) or int(row.get("remark_note_count") or 0) > 0
+                    if has_rem:
+                        snippet = note_txt.replace("\n", " ")
+                        if len(snippet) > 42:
+                            snippet = snippet[:39] + "..."
+                        item = QTableWidgetItem(snippet)
+                        ind = get_status_remark_indicator(str(row.get("status") or ""), has_remark=True)
+                        if ind is not None:
+                            icon = make_status_remark_dot_icon(str(row.get("status") or ""), has_remark=True)
+                            if icon is not None:
+                                item.setIcon(icon)
+                            item.setToolTip(f"[{ind[2]}] {note_txt}")
+                        else:
+                            item.setToolTip(note_txt)
+                    else:
+                        item = QTableWidgetItem("")
+                else:
+                    item = QTableWidgetItem(raw_val)
                 if key == "id":
                     item.setData(Qt.ItemDataRole.UserRole, int(row["id"]))
                 self.table.setItem(r_idx, c_idx, item)
@@ -389,6 +412,32 @@ class AssetTableView(QWidget):
         if dlg.exec():
             self._emit_changed()
 
+    def _search_suggestions(self, query: str, limit: int | None) -> tuple[list[dict[str, Any]], int]:
+        active_subcat_id = (
+            self.subcategory_id
+            if self.subcategory_id is not None
+            else (self.subcat_combo.currentData() if self.category_slug else None)
+        )
+        return self.service.assets.search_asset_suggestions(
+            query,
+            category_slug=self.category_slug,
+            subcategory_id=active_subcat_id,
+            limit=limit,
+        )
+
+    def _on_suggestion_selected(self, asset_id: int) -> None:
+        self.refresh()
+        target_row = -1
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it and int(it.data(Qt.ItemDataRole.UserRole) or it.text() or 0) == asset_id:
+                target_row = r
+                break
+        if target_row >= 0:
+            self.table.selectRow(target_row)
+        dlg = AssetDetailDialog(self.service, asset_id, on_changed=self._emit_changed, parent=self)
+        dlg.exec()
+
     def _assign_selected(self) -> None:
         ids = self._selected_asset_ids()
         if not ids:
@@ -402,6 +451,7 @@ class AssetTableView(QWidget):
             self.service.org.list_departments(include_inactive=False),
             self.service.org.list_locations(include_inactive=False),
             is_transfer=bool(asset["assigned_employee_id"]),
+            org_repo=self.service.org,
             parent=self,
         )
         if dlg.exec():

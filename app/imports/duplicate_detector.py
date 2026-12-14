@@ -23,6 +23,7 @@ def detect_duplicates(
     existing_tags: set[str],
     existing_serials: set[str],
     existing_signatures: set[tuple[str, str, str]] | None = None,
+    existing_tag_serials: dict[str, str] | None = None,
 ) -> list[DuplicateFinding]:
     """
     Detect duplicates within the batch and against existing database assets.
@@ -32,10 +33,12 @@ def detect_duplicates(
     seen_tags: dict[str, int] = {}
     seen_serials: dict[str, int] = {}
     sigs = existing_signatures or set()
+    tag_serials = existing_tag_serials or {}
 
     for row in validated_rows:
         tag_u = row.asset_tag.strip().upper()
         sn_u = row.serial_number.strip().upper()
+        matched_existing_tag = False
 
         if tag_u and not row.is_tag_pending:
             if tag_u in seen_tags:
@@ -46,6 +49,7 @@ def detect_duplicates(
                 row.duplicate_action = "SKIP"
                 findings.append(DuplicateFinding(row.source_row_number, row.asset_tag, row.serial_number, "IN_FILE_ID", msg, True))
             elif tag_u in existing_tags:
+                matched_existing_tag = True
                 msg = f"Asset ID '{row.asset_tag}' already exists in database (choose Skip or Update Empty Fields)"
                 row.warnings.append(msg)
                 row.import_status = "Already Exists"
@@ -62,7 +66,7 @@ def detect_duplicates(
                 row.import_status = "Duplicate Suspected"
                 row.duplicate_action = "SKIP"
                 findings.append(DuplicateFinding(row.source_row_number, row.asset_tag, row.serial_number, "IN_FILE_SERIAL", msg, True))
-            elif sn_u in existing_serials:
+            elif sn_u in existing_serials and not (matched_existing_tag and tag_serials.get(tag_u, "") == sn_u):
                 msg = f"Serial Number '{row.serial_number}' already exists in database (flagged for review)"
                 row.warnings.append(msg)
                 row.completeness_status = "Duplicate Suspected"

@@ -87,9 +87,10 @@ class DashboardWidget(QWidget):
         self._kpi_labels: dict[str, QLabel] = {}
         kpi_defs = [
             ("total_assets", "Total Assets", "#1d4ed8", ""),
+            ("total_employees", "Total Employees", "#0284c7", ""),
+            ("employees_with_assets", "Employees w/ Assets", "#0d9488", ""),
             ("assigned_assets", "Assigned Assets", "#2563eb", ""),
             ("available_assets", "Available Assets", "#16a34a", ""),
-            ("under_repair_assets", "Under Repair", "#d97706", ""),
             ("retired_assets", "Retired Assets", "#64748b", ""),
             ("lost_assets", "Lost Assets", "#dc2626", ""),
             ("incomplete_assets", "Incomplete Records", "#eab308", "Incomplete"),
@@ -116,6 +117,19 @@ class DashboardWidget(QWidget):
             self._kpi_labels[key] = val
             self._kpi_grid.addWidget(card, idx // 4, idx % 4)
         self._layout.addLayout(self._kpi_grid)
+
+        # Compact Recent Import Activity strip
+        imp_card = QFrame()
+        imp_card.setProperty("class", "Card")
+        il = QHBoxLayout(imp_card)
+        il.setContentsMargins(12, 8, 12, 8)
+        imp_hdr = QLabel("Recent Import Activity:")
+        imp_hdr.setStyleSheet("font-weight: 700;")
+        self._recent_import_lbl = QLabel("No imports recorded yet.")
+        self._recent_import_lbl.setProperty("class", "PageSubtitle")
+        il.addWidget(imp_hdr)
+        il.addWidget(self._recent_import_lbl, 1)
+        self._layout.addWidget(imp_card)
 
         # Category Cards Section
         cat_hdr = QLabel("Inventory Categories & Peripherals Breakdown")
@@ -178,6 +192,16 @@ class DashboardWidget(QWidget):
         for k, lbl in self._kpi_labels.items():
             lbl.setText(str(data.get(k, 0)))
 
+        li = data.get("latest_import")
+        if li:
+            mode = li.get("import_mode") or "Full Import"
+            self._recent_import_lbl.setText(
+                f"{li.get('imported_at', '')}  •  {li.get('original_filename', '')}  •  "
+                f"Mode: {mode}  •  Imported: {li.get('imported_rows', 0)}  •  Status: {li.get('status', '')}"
+            )
+        else:
+            self._recent_import_lbl.setText("No imports recorded yet.")
+
         # Rebuild category cards dynamically
         while self._cat_grid.count():
             item = self._cat_grid.takeAt(0)
@@ -209,7 +233,7 @@ class DashboardWidget(QWidget):
             cl.addLayout(top)
 
             stats_lbl = QLabel(
-                f"Assigned: {c['assigned'] or 0}  •  Available: {c['available'] or 0}  •  Repair: {c['under_repair'] or 0}"
+                f"Assigned: {c['assigned'] or 0}  •  Available: {c['available'] or 0}"
             )
             stats_lbl.setStyleSheet("font-size: 8.8pt; color: #64748b;")
             cl.addWidget(stats_lbl)

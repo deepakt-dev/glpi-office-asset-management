@@ -154,6 +154,14 @@ class OrgRepository:
             params.extend([q, q, q, q])
         sql = f"""
             SELECT e.*, COALESCE(d.name, '') AS department_name,
+                   COALESCE(
+                       (SELECT asg.location_id FROM assignments asg
+                        WHERE asg.employee_id = e.id AND asg.is_active = 1 AND asg.location_id IS NOT NULL
+                        ORDER BY asg.id DESC LIMIT 1),
+                       (SELECT asg2.location_id FROM assignments asg2
+                        WHERE asg2.employee_id = e.id AND asg2.location_id IS NOT NULL
+                        ORDER BY asg2.id DESC LIMIT 1)
+                   ) AS last_location_id,
                    (SELECT COUNT(*) FROM assets a WHERE a.assigned_employee_id = e.id AND a.is_deleted = 0) AS assigned_asset_count
             FROM employees e
             LEFT JOIN departments d ON d.id = e.department_id
@@ -162,6 +170,148 @@ class OrgRepository:
         """
         with self.db.read_conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def search_employees(self, query: str = "", limit: int | None = 5) -> tuple[list[dict[str, Any]], int]:
+        """
+        Search employees cleanly in SQLite with exact 4-tier priority:
+        1. Employee name prefix
+        2. Employee code / DB ID prefix
+        3. Other employee name partial match
+        4. Other employee code / DB ID partial match
+        """
+        q = (query or "").strip()
+        with self.db.read_conn() as conn:
+            loc_join = """
+                LEFT JOIN (
+                    SELECT employee_id, location_id
+                    FROM (
+                        SELECT employee_id, location_id, is_active, id,
+                               ROW_NUMBER() OVER (PARTITION BY employee_id ORDER BY is_active DESC, id DESC) AS rn
+                        FROM assignments
+                        WHERE employee_id IS NOT NULL AND location_id IS NOT NULL
+                    )
+                    WHERE rn = 1
+                ) latest_loc ON latest_loc.employee_id = e.id
+                LEFT JOIN locations l ON l.id = latest_loc.location_id
+            """
+            if not q:
+                total = int(conn.execute("SELECT COUNT(*) FROM employees").fetchone()[0])
+                lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+                rows = conn.execute(
+                    f"""
+                    SELECT e.*, COALESCE(d.name, '') AS department_name,
+                           latest_loc.location_id AS last_location_id,
+                           COALESCE(l.name, '') AS last_location_name
+                    FROM employees e
+                    LEFT JOIN departments d ON d.id = e.department_id
+                    {loc_join}
+                    ORDER BY e.full_name COLLATE NOCASE, e.id
+                    {lim_sql}
+                    """
+                ).fetchall()
+                return [dict(r) for r in rows], total
+
+            ql = q.lower()
+            like_any = f"%{ql}%"
+            like_prefix = f"{ql}%"
+            where = "(LOWER(e.full_name) LIKE ? OR LOWER(e.employee_code) LIKE ? OR CAST(e.id AS TEXT) LIKE ?)"
+            total = int(
+                conn.execute(f"SELECT COUNT(*) FROM employees e WHERE {where}", (like_any, like_any, like_any)).fetchone()[0]
+            )
+            lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+            rows = conn.execute(
+                f"""
+                SELECT e.*, COALESCE(d.name, '') AS department_name,
+                       latest_loc.location_id AS last_location_id,
+                       COALESCE(l.name, '') AS last_location_name
+                FROM employees e
+                LEFT JOIN departments d ON d.id = e.department_id
+                {loc_join}
+                WHERE {where}
+                ORDER BY
+                    CASE
+                        WHEN LOWER(e.full_name) LIKE ? THEN 0
+                        WHEN LOWER(e.employee_code) LIKE ? OR CAST(e.id AS TEXT) LIKE ? THEN 1
+                        WHEN LOWER(e.full_name) LIKE ? THEN 2
+                        ELSE 3
+                    END,
+                    e.full_name COLLATE NOCASE,
+                    e.id
+                {lim_sql}
+                """,
+                (like_any, like_any, like_any, like_prefix, like_prefix, like_prefix, like_any),
+            ).fetchall()
+            return [dict(r) for r in rows], total
+
+    def search_departments(self, query: str = "", limit: int | None = 5) -> tuple[list[dict[str, Any]], int]:
+        """Search active departments with prefix-first ranking."""
+        q = (query or "").strip()
+        with self.db.read_conn() as conn:
+            if not q:
+                total = int(conn.execute("SELECT COUNT(*) FROM departments WHERE active = 1").fetchone()[0])
+                lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+                rows = conn.execute(
+                    f"SELECT * FROM departments WHERE active = 1 ORDER BY name COLLATE NOCASE {lim_sql}"
+                ).fetchall()
+                return [dict(r) for r in rows], total
+            ql = q.lower()
+            like_any = f"%{ql}%"
+            like_prefix = f"{ql}%"
+            like_word = f"% {ql}%"
+            where = "active = 1 AND (LOWER(name) LIKE ? OR LOWER(code) LIKE ?)"
+            total = int(conn.execute(f"SELECT COUNT(*) FROM departments WHERE {where}", (like_any, like_any)).fetchone()[0])
+            lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+            rows = conn.execute(
+                f"""
+                SELECT * FROM departments
+                WHERE {where}
+                ORDER BY
+                    CASE
+                        WHEN LOWER(name) LIKE ? THEN 0
+                        WHEN LOWER(code) LIKE ? OR LOWER(name) LIKE ? THEN 1
+                        ELSE 2
+                    END,
+                    name COLLATE NOCASE
+                {lim_sql}
+                """,
+                (like_any, like_any, like_prefix, like_prefix, like_word),
+            ).fetchall()
+            return [dict(r) for r in rows], total
+
+    def search_locations(self, query: str = "", limit: int | None = 5) -> tuple[list[dict[str, Any]], int]:
+        """Search active locations with prefix-first ranking."""
+        q = (query or "").strip()
+        with self.db.read_conn() as conn:
+            if not q:
+                total = int(conn.execute("SELECT COUNT(*) FROM locations WHERE active = 1").fetchone()[0])
+                lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+                rows = conn.execute(
+                    f"SELECT * FROM locations WHERE active = 1 ORDER BY name COLLATE NOCASE {lim_sql}"
+                ).fetchall()
+                return [dict(r) for r in rows], total
+            ql = q.lower()
+            like_any = f"%{ql}%"
+            like_prefix = f"{ql}%"
+            like_word = f"% {ql}%"
+            where = "active = 1 AND LOWER(name) LIKE ?"
+            total = int(conn.execute(f"SELECT COUNT(*) FROM locations WHERE {where}", (like_any,)).fetchone()[0])
+            lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+            rows = conn.execute(
+                f"""
+                SELECT * FROM locations
+                WHERE {where}
+                ORDER BY
+                    CASE
+                        WHEN LOWER(name) LIKE ? THEN 0
+                        WHEN LOWER(name) LIKE ? THEN 1
+                        ELSE 2
+                    END,
+                    name COLLATE NOCASE
+                {lim_sql}
+                """,
+                (like_any, like_prefix, like_word),
+            ).fetchall()
+            return [dict(r) for r in rows], total
 
     def upsert_employee(
         self,

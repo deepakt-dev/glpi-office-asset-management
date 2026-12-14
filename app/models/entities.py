@@ -14,11 +14,15 @@ PERIPHERAL_SUBCATEGORIES = [
     ("webcams", "Webcams"),
     ("docking_stations", "Docking Stations"),
     ("adapters", "Adapters"),
-    ("external_hdds_ssds", "External HDDs / SSDs"),
     ("pen_drives", "Pen Drives"),
     ("network_accessories", "Network Accessories"),
     ("cables", "Cables"),
     ("other_peripherals", "Other Peripherals"),
+]
+
+STORAGE_SUBCATEGORIES = [
+    ("hdd", "HDD"),
+    ("ssd", "SSD"),
 ]
 
 OTHER_EQUIPMENT_SUBCATEGORIES = [
@@ -56,21 +60,23 @@ SUBCATEGORIES_BY_PARENT: dict[str, list[tuple[str, str]]] = {
     "computers": COMPUTERS_SUBCATEGORIES,
     "printing_scanning": PRINTING_SCANNING_SUBCATEGORIES,
     "peripherals": PERIPHERAL_SUBCATEGORIES,
+    "storage_devices": STORAGE_SUBCATEGORIES,
     "networking": NETWORKING_SUBCATEGORIES,
     "power_equipment": POWER_EQUIPMENT_SUBCATEGORIES,
     "other_equipment": OTHER_EQUIPMENT_SUBCATEGORIES,
     "uncategorized": UNCATEGORIZED_SUBCATEGORIES,
 }
 
-# Final 7-parent category hierarchy (v3 includes Uncategorized for safe incomplete imports)
+# Final 8-parent category hierarchy (v5 adds Storage Devices -> HDD / SSD)
 DEFAULT_CATEGORIES = [
     ("computers", "Computers", 1, 1),
     ("printing_scanning", "Printing & Scanning", 1, 2),
     ("peripherals", "Peripherals", 1, 3),
-    ("networking", "Networking Equipment", 1, 4),
-    ("power_equipment", "Power Equipment", 1, 5),
-    ("other_equipment", "Other Equipment", 1, 6),
-    ("uncategorized", "Uncategorized", 1, 7),
+    ("storage_devices", "Storage Devices", 1, 4),
+    ("networking", "Networking Equipment", 1, 5),
+    ("power_equipment", "Power Equipment", 1, 6),
+    ("other_equipment", "Other Equipment", 1, 7),
+    ("uncategorized", "Uncategorized", 1, 8),
 ]
 
 COMPLETENESS_STATUSES = (
@@ -231,6 +237,8 @@ class AssetRecord:
     source_row: int | None = None
     is_tag_pending: bool = False
     completeness_status: str = "Complete"
+    remark_color: str = ""  # '', 'green', 'red', 'blue', 'neutral'
+    remark_source: str = ""
 
 
 def compute_completeness_status(

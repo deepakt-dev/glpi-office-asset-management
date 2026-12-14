@@ -189,7 +189,10 @@ def test_real_org_workbook_analysis_if_present():
     real_wb = Path(r"C:\Users\deepa\OneDrive\Desktop\NOVEMBER_INVENTORY_2026_current - Copy.xlsx")
     if not real_wb.exists():
         return
-    analysis = analyse_file(real_wb)
+    try:
+        analysis = analyse_file(real_wb)
+    except PermissionError:
+        pytest.skip("Desktop workbook is currently locked by another application (e.g. Excel)")
     assert "Chart1" in analysis.skipped_non_worksheets
     assert len(analysis.sheets) == 25
     by_name = {s.name: s for s in analysis.sheets}

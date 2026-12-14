@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QStackedWidget,
     QStatusBar,
     QVBoxLayout,
@@ -30,7 +31,9 @@ from app.database.repositories.settings_repo import SettingsRepository
 from app.services.asset_service import AssetService
 from app.services.backup_service import BackupService
 from app.services.dashboard_service import DashboardService
+from app.services.recovery_service import RecoveryService
 from app.services.report_service import ReportService
+from app.services.undo_service import ImportUndoService
 from app.ui.assets.asset_table_widget import AssetTableView
 from app.ui.backup.backup_view import BackupRestoreView
 from app.ui.dashboard.dashboard_widget import DashboardWidget
@@ -41,6 +44,14 @@ from app.ui.imports.import_history_view import ImportHistoryView
 from app.ui.imports.import_wizard_view import ImportWizardView
 from app.ui.reports.reports_view import ReportsView
 from app.ui.settings.settings_view import SettingsView
+from app.ui.widgets.category_dialogs import (
+    run_add_category_dialog,
+    run_add_subcategory_dialog,
+    run_delete_category_dialog,
+    run_delete_subcategory_dialog,
+    run_rename_category_dialog,
+    run_rename_subcategory_dialog,
+)
 from app.ui.widgets.category_sidebar import SidebarNavWidget
 
 
@@ -51,16 +62,21 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.paths = paths or resolve_app_paths()
         setup_logging(self.paths.logs_dir)
+        self._verify_existing_db_if_present()
         self.db = DatabaseManager(self.paths.db_path)
-        self.schema_version = run_migrations(self.db)
+        self.schema_version = run_migrations(self.db, paths=self.paths, auto_backup=True)
 
         self.asset_service = AssetService(self.db, self.paths)
         self.dashboard_service = DashboardService(self.db)
         self.report_service = ReportService(self.db, self.paths)
         self.backup_service = BackupService(self.db, self.paths)
+        self.undo_service = ImportUndoService(self.db, self.paths)
         self.org_repo = OrgRepository(self.db)
         self.import_repo = ImportRepository(self.db)
         self.settings_repo = SettingsRepository(self.db)
+        self.recovery_service = RecoveryService(
+            self.db, self.paths, self.backup_service, self.undo_service, self.import_repo
+        )
 
         self.setWindowTitle("Independent Asset Manager")
         self.resize(1340, 820)
@@ -83,7 +99,15 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(0)
 
-        self.sidebar = SidebarNavWidget(on_navigate=self._on_sidebar_navigate)
+        self.sidebar = SidebarNavWidget(
+            on_navigate=self._on_sidebar_navigate,
+            on_add_category=self._handle_add_category,
+            on_add_subcategory=self._handle_add_subcategory,
+            on_rename_category=self._handle_rename_category,
+            on_delete_category=self._handle_delete_category,
+            on_rename_subcategory=self._handle_rename_subcategory,
+            on_delete_subcategory=self._handle_delete_subcategory,
+        )
         sl.addWidget(self.sidebar, 1)
 
         root.addWidget(sidebar)
@@ -95,7 +119,9 @@ class MainWindow(QMainWindow):
 
         # Status Bar
         sb = QStatusBar()
-        sb.showMessage(f"Offline Ready  •  SQLite Schema v{self.schema_version}  •  Data: {self.paths.root}")
+        mode_lbl = "Portable Mode" if self.paths.is_portable else "Offline Ready"
+        loc_lbl = str(self.paths.data_dir if self.paths.is_portable else self.paths.root)
+        sb.showMessage(f"{mode_lbl}  •  SQLite Schema v{self.schema_version}  •  Data: {loc_lbl}")
         self.setStatusBar(sb)
 
         # Instantiate views
@@ -117,8 +143,17 @@ class MainWindow(QMainWindow):
         self._pages["employees"] = EmployeesView(self.org_repo, on_changed=self._refresh_all_dependent_views)
         self._pages["departments"] = DepartmentsView(self.org_repo, on_changed=self._refresh_all_dependent_views)
         self._pages["locations"] = LocationsView(self.org_repo, on_changed=self._refresh_all_dependent_views)
-        self._pages["import_data"] = ImportWizardView(self.db, self.paths, on_import_completed=self._refresh_all_dependent_views)
-        self._pages["import_history"] = ImportHistoryView(self.import_repo)
+        self._pages["import_data"] = ImportWizardView(
+            self.db,
+            self.paths,
+            on_import_completed=self._refresh_all_dependent_views,
+            on_view_previous_import=self._open_previous_import_batch,
+        )
+        self._pages["import_history"] = ImportHistoryView(
+            self.import_repo,
+            undo_service=self.undo_service,
+            on_undo_completed=self._refresh_all_dependent_views,
+        )
         self._pages["reports"] = ReportsView(self.report_service, self.org_repo)
         self._pages["settings"] = SettingsView(
             self.settings_repo,
@@ -127,12 +162,42 @@ class MainWindow(QMainWindow):
             on_theme_changed=self.apply_theme,
             on_schema_ref_changed=self._refresh_all_dependent_views,
         )
-        self._pages["backup"] = BackupRestoreView(self.backup_service, on_restored=self._refresh_all_dependent_views)
+        self._pages["backup"] = BackupRestoreView(
+            self.backup_service,
+            on_restored=self._refresh_all_dependent_views,
+            recovery_service=self.recovery_service,
+        )
 
         for widget in self._pages.values():
             self.stack.addWidget(widget)
 
         self.sidebar.refresh_counts(self.asset_service.assets.get_navigation_counts())
+
+    def _verify_existing_db_if_present(self) -> None:
+        """Never silently overwrite an existing database on startup; verify integrity if already present."""
+        import sqlite3
+
+        dbp = self.paths.db_path
+        if not dbp.exists() or dbp.stat().st_size == 0:
+            return
+        try:
+            conn = sqlite3.connect(str(dbp), timeout=10.0)
+            try:
+                res = conn.execute("PRAGMA quick_check;").fetchone()
+                if not res or str(res[0]).lower() != "ok":
+                    raise RuntimeError(f"Database integrity check returned: {res}")
+            finally:
+                conn.close()
+        except Exception as exc:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.critical(
+                self,
+                "Database Integrity Error",
+                f"Existing database at:\n{dbp}\ncould not be verified safely:\n{exc}\n\n"
+                "The application will not overwrite your existing file. Restore a verified backup from Backups/ or contact support.",
+            )
+            raise
 
     def apply_theme(self, mode: str) -> None:
         app = QApplication.instance()
@@ -154,6 +219,12 @@ class MainWindow(QMainWindow):
     def _open_add_from_dashboard(self) -> None:
         self.navigate("all_assets")
         self.inventory_view.add_asset()
+
+    def _open_previous_import_batch(self, batch_id: int) -> None:
+        self.navigate("import_history")
+        hist_view = self._pages.get("import_history")
+        if hasattr(hist_view, "select_batch"):
+            hist_view.select_batch(batch_id)  # type: ignore[attr-defined]
 
     def _on_sidebar_navigate(self, nav_id: str, meta: dict[str, Any]) -> None:
         if nav_id == "all_assets":
@@ -180,10 +251,57 @@ class MainWindow(QMainWindow):
             if hasattr(widget, "refresh"):
                 widget.refresh()
 
+    def _handle_add_category(self) -> None:
+        new_id = run_add_category_dialog(self, self.asset_service.assets)
+        if new_id is not None:
+            cat = self.asset_service.assets.get_category_by_id(new_id)
+            self._refresh_all_dependent_views()
+            if cat:
+                self.sidebar.select_programmatically(f"cat:{cat['slug']}", emit=True)
+
+    def _handle_add_subcategory(self, parent_cat: dict[str, Any]) -> None:
+        res = run_add_subcategory_dialog(self, self.asset_service.assets, default_category_id=int(parent_cat["id"]))
+        if res is not None:
+            cid, _ = res
+            cat = self.asset_service.assets.get_category_by_id(cid)
+            slug = str(cat["slug"]) if cat else str(parent_cat.get("slug", ""))
+            if slug:
+                self.sidebar.expand_category(slug, True)
+            self._refresh_all_dependent_views()
+
+    def _handle_rename_category(self, cat: dict[str, Any]) -> None:
+        if run_rename_category_dialog(self, self.asset_service.assets, cat):
+            self._refresh_all_dependent_views()
+            if self.sidebar.active_id() == f"cat:{cat['slug']}":
+                self.sidebar.select_programmatically(f"cat:{cat['slug']}", emit=True)
+
+    def _handle_delete_category(self, cat: dict[str, Any]) -> None:
+        was_active = self.sidebar.active_id() == f"cat:{cat['slug']}" or self.sidebar.active_id().startswith(
+            f"sub:{cat['slug']}:"
+        )
+        if run_delete_category_dialog(self, self.asset_service.assets, cat):
+            self._refresh_all_dependent_views()
+            if was_active:
+                self.navigate("all_assets")
+
+    def _handle_rename_subcategory(self, parent_cat: dict[str, Any], sub: dict[str, Any]) -> None:
+        if run_rename_subcategory_dialog(self, self.asset_service.assets, sub):
+            self._refresh_all_dependent_views()
+
+    def _handle_delete_subcategory(self, parent_cat: dict[str, Any], sub: dict[str, Any]) -> None:
+        s_nav = f"sub:{parent_cat['slug']}:{sub['slug']}"
+        was_active = self.sidebar.active_id() == s_nav
+        if run_delete_subcategory_dialog(self, self.asset_service.assets, parent_cat, sub):
+            self._refresh_all_dependent_views()
+            if was_active:
+                self.sidebar.select_programmatically(f"cat:{parent_cat['slug']}", emit=True)
+
     def _refresh_all_dependent_views(self) -> None:
         self.sidebar.refresh_counts(self.asset_service.assets.get_navigation_counts())
         cur = self.stack.currentWidget()
         self.inventory_view.reload_filters()
+        if "import_data" in self._pages and hasattr(self._pages["import_data"], "refresh_reference_lists"):
+            self._pages["import_data"].refresh_reference_lists()  # type: ignore[attr-defined]
         if hasattr(cur, "refresh"):
             cur.refresh()
         self._pages["dashboard"].refresh()  # type: ignore[attr-defined]
@@ -192,7 +310,15 @@ class MainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Independent Asset Manager")
-    win = MainWindow()
+    try:
+        win = MainWindow()
+    except Exception as exc:
+        QMessageBox.critical(
+            None,
+            "Startup Safety Check Failed",
+            f"Independent Asset Manager could not start safely:\n\n{exc}",
+        )
+        return 1
     win.show()
     return app.exec()
 

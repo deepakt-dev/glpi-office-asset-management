@@ -27,17 +27,175 @@ class AssetRepository:
             row = conn.execute("SELECT * FROM asset_categories WHERE slug = ?", (slug,)).fetchone()
             return dict(row) if row else None
 
-    def add_category(self, name: str, has_subcategories: bool = False) -> int:
+    def get_category_by_id(self, category_id: int) -> dict[str, Any] | None:
+        with self.db.read_conn() as conn:
+            row = conn.execute("SELECT * FROM asset_categories WHERE id = ?", (int(category_id),)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _make_slug(name: str, fallback: str) -> str:
+        return "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_") or fallback
+
+    def add_category(
+        self,
+        name: str,
+        has_subcategories: bool = True,
+        description: str = "",
+        icon_text: str = "",
+    ) -> int:
         clean = name.strip()
         if not clean:
             raise ValueError("Category name is required.")
-        slug = "".join(ch if ch.isalnum() else "_" for ch in clean.lower()).strip("_") or "custom_cat"
+        desc = (description or "").strip()
+        icon = (icon_text or "").strip()
+        base_slug = self._make_slug(clean, "custom_cat")
         with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT id, active FROM asset_categories WHERE LOWER(TRIM(name)) = LOWER(?)",
+                (clean,),
+            ).fetchone()
+            if existing:
+                if int(existing["active"]) == 1:
+                    raise ValueError(f"Category '{clean}' already exists.")
+                conn.execute(
+                    """
+                    UPDATE asset_categories
+                    SET active = 1, name = ?, has_subcategories = ?, description = ?, icon_text = ?
+                    WHERE id = ?
+                    """,
+                    (clean, 1 if has_subcategories else 0, desc, icon, int(existing["id"])),
+                )
+                return int(existing["id"])
+
+            slug = base_slug
+            suffix = 2
+            while conn.execute("SELECT 1 FROM asset_categories WHERE slug = ?", (slug,)).fetchone():
+                slug = f"{base_slug}_{suffix}"
+                suffix += 1
+
+            # Place custom categories right after active non-uncategorized categories
+            max_sort_row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 70) AS m FROM asset_categories WHERE slug != 'uncategorized'"
+            ).fetchone()
+            uncat_row = conn.execute(
+                "SELECT sort_order FROM asset_categories WHERE slug = 'uncategorized'"
+            ).fetchone()
+            next_sort = int(max_sort_row["m"]) + 10
+            if uncat_row and next_sort >= int(uncat_row["sort_order"]) and int(uncat_row["sort_order"]) < 900:
+                conn.execute("UPDATE asset_categories SET sort_order = 900 WHERE slug = 'uncategorized'")
+
             cur = conn.execute(
-                "INSERT INTO asset_categories (slug, name, has_subcategories, is_system, sort_order, active) VALUES (?, ?, ?, 0, 200, 1)",
-                (slug, clean, 1 if has_subcategories else 0),
+                """
+                INSERT INTO asset_categories (slug, name, has_subcategories, is_system, sort_order, active, description, icon_text)
+                VALUES (?, ?, ?, 0, ?, 1, ?, ?)
+                """,
+                (slug, clean, 1 if has_subcategories else 0, next_sort, desc, icon),
             )
             return int(cur.lastrowid)
+
+    def rename_category(
+        self,
+        category_id: int,
+        new_name: str,
+        description: str | None = None,
+        icon_text: str | None = None,
+    ) -> None:
+        clean = new_name.strip()
+        if not clean:
+            raise ValueError("Category name is required.")
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM asset_categories WHERE id = ? AND active = 1", (int(category_id),)).fetchone()
+            if not row:
+                raise ValueError("Category not found.")
+            if str(row["slug"]) == "uncategorized":
+                raise ValueError("The built-in Uncategorized bucket cannot be renamed.")
+            dup = conn.execute(
+                "SELECT id FROM asset_categories WHERE active = 1 AND id != ? AND LOWER(TRIM(name)) = LOWER(?)",
+                (int(category_id), clean),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"Another active category named '{clean}' already exists.")
+            new_desc = str(row["description"] or "") if description is None else description.strip()
+            new_icon = str(row["icon_text"] or "") if icon_text is None else icon_text.strip()
+            conn.execute(
+                "UPDATE asset_categories SET name = ?, description = ?, icon_text = ? WHERE id = ?",
+                (clean, new_desc, new_icon, int(category_id)),
+            )
+
+    def count_category_assets(self, category_id: int) -> int:
+        with self.db.read_conn() as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM assets WHERE category_id = ? AND is_deleted = 0",
+                    (int(category_id),),
+                ).fetchone()[0]
+            )
+
+    def delete_category(
+        self,
+        category_id: int,
+        reassign_to_category_id: int | None = None,
+        reassign_to_subcategory_id: int | None = None,
+        actor: str = "Local Operator",
+    ) -> dict[str, int]:
+        cid = int(category_id)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM asset_categories WHERE id = ? AND active = 1", (cid,)).fetchone()
+            if not row:
+                raise ValueError("Category not found.")
+            if int(row["is_system"]) == 1:
+                raise ValueError(f"Built-in category '{row['name']}' cannot be deleted.")
+
+            active_assets = conn.execute(
+                "SELECT id, asset_tag FROM assets WHERE category_id = ? AND is_deleted = 0",
+                (cid,),
+            ).fetchall()
+            reassigned = 0
+            if active_assets:
+                if reassign_to_category_id is None or int(reassign_to_category_id) == cid:
+                    raise ValueError(
+                        f"Category '{row['name']}' still contains {len(active_assets)} active asset(s). "
+                        "Select a target category to reassign them first."
+                    )
+                target_cid = int(reassign_to_category_id)
+                tcat = conn.execute("SELECT id, name FROM asset_categories WHERE id = ? AND active = 1", (target_cid,)).fetchone()
+                if not tcat:
+                    raise ValueError("Selected target category was not found or is inactive.")
+                target_sub_id: int | None = None
+                if reassign_to_subcategory_id is not None:
+                    tsub = conn.execute(
+                        "SELECT id FROM asset_subcategories WHERE id = ? AND category_id = ? AND active = 1",
+                        (int(reassign_to_subcategory_id), target_cid),
+                    ).fetchone()
+                    if not tsub:
+                        raise ValueError("Selected target subcategory does not belong to the chosen target category.")
+                    target_sub_id = int(tsub["id"])
+
+                conn.execute(
+                    "UPDATE assets SET category_id = ?, subcategory_id = ?, updated_at = datetime('now') WHERE category_id = ? AND is_deleted = 0",
+                    (target_cid, target_sub_id, cid),
+                )
+                for a in active_assets:
+                    conn.execute(
+                        "INSERT INTO asset_history (asset_id, event_type, summary, actor) VALUES (?, 'CATEGORY_REASSIGNED', ?, ?)",
+                        (int(a["id"]), f"Moved from category '{row['name']}' to '{tcat['name']}' before category removal", actor),
+                    )
+                reassigned = len(active_assets)
+
+            total_refs = int(conn.execute("SELECT COUNT(*) FROM assets WHERE category_id = ?", (cid,)).fetchone()[0])
+            profile_refs = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM import_profiles WHERE category_slug = ?",
+                    (str(row["slug"]),),
+                ).fetchone()[0]
+            )
+            if total_refs == 0 and profile_refs == 0:
+                conn.execute("DELETE FROM asset_subcategories WHERE category_id = ?", (cid,))
+                conn.execute("DELETE FROM asset_categories WHERE id = ?", (cid,))
+            else:
+                conn.execute("UPDATE asset_subcategories SET active = 0 WHERE category_id = ?", (cid,))
+                conn.execute("UPDATE asset_categories SET active = 0 WHERE id = ?", (cid,))
+            return {"reassigned": reassigned}
 
     def list_subcategories(self, category_id: int | None = None, category_slug: str | None = None, active_only: bool = True) -> list[dict[str, Any]]:
         where = ["1=1"]
@@ -60,17 +218,132 @@ class AssetRepository:
         with self.db.read_conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
-    def add_subcategory(self, category_id: int, name: str) -> int:
+    def add_subcategory(self, category_id: int, name: str, description: str = "") -> int:
         clean = name.strip()
         if not clean:
             raise ValueError("Subcategory name is required.")
-        slug = "".join(ch if ch.isalnum() else "_" for ch in clean.lower()).strip("_") or "subcat"
+        desc = (description or "").strip()
+        cid = int(category_id)
+        base_slug = self._make_slug(clean, "subcat")
         with self.db.transaction() as conn:
+            cat = conn.execute("SELECT id, slug FROM asset_categories WHERE id = ? AND active = 1", (cid,)).fetchone()
+            if not cat:
+                raise ValueError("Parent category not found.")
+            existing = conn.execute(
+                "SELECT id, active FROM asset_subcategories WHERE category_id = ? AND LOWER(TRIM(name)) = LOWER(?)",
+                (cid, clean),
+            ).fetchone()
+            if existing:
+                if int(existing["active"]) == 1:
+                    raise ValueError(f"Subcategory '{clean}' already exists under this category.")
+                conn.execute(
+                    "UPDATE asset_subcategories SET active = 1, name = ?, description = ? WHERE id = ?",
+                    (clean, desc, int(existing["id"])),
+                )
+                conn.execute("UPDATE asset_categories SET has_subcategories = 1 WHERE id = ?", (cid,))
+                return int(existing["id"])
+
+            slug = base_slug
+            suffix = 2
+            while conn.execute(
+                "SELECT 1 FROM asset_subcategories WHERE category_id = ? AND slug = ?",
+                (cid, slug),
+            ).fetchone():
+                slug = f"{base_slug}_{suffix}"
+                suffix += 1
+
             cur = conn.execute(
-                "INSERT INTO asset_subcategories (category_id, slug, name, active) VALUES (?, ?, ?, 1)",
-                (category_id, slug, clean),
+                "INSERT INTO asset_subcategories (category_id, slug, name, active, description) VALUES (?, ?, ?, 1, ?)",
+                (cid, slug, clean, desc),
             )
+            conn.execute("UPDATE asset_categories SET has_subcategories = 1 WHERE id = ?", (cid,))
             return int(cur.lastrowid)
+
+    def rename_subcategory(self, subcategory_id: int, new_name: str, description: str | None = None) -> None:
+        clean = new_name.strip()
+        if not clean:
+            raise ValueError("Subcategory name is required.")
+        sid = int(subcategory_id)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM asset_subcategories WHERE id = ? AND active = 1", (sid,)).fetchone()
+            if not row:
+                raise ValueError("Subcategory not found.")
+            dup = conn.execute(
+                """
+                SELECT id FROM asset_subcategories
+                WHERE category_id = ? AND active = 1 AND id != ? AND LOWER(TRIM(name)) = LOWER(?)
+                """,
+                (int(row["category_id"]), sid, clean),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"Subcategory '{clean}' already exists under this parent category.")
+            new_desc = str(row["description"] or "") if description is None else description.strip()
+            conn.execute(
+                "UPDATE asset_subcategories SET name = ?, description = ? WHERE id = ?",
+                (clean, new_desc, sid),
+            )
+
+    def count_subcategory_assets(self, subcategory_id: int) -> int:
+        with self.db.read_conn() as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM assets WHERE subcategory_id = ? AND is_deleted = 0",
+                    (int(subcategory_id),),
+                ).fetchone()[0]
+            )
+
+    def delete_subcategory(
+        self,
+        subcategory_id: int,
+        reassign_to_subcategory_id: int | None = None,
+        clear_subcategory: bool = False,
+        actor: str = "Local Operator",
+    ) -> dict[str, int]:
+        sid = int(subcategory_id)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM asset_subcategories WHERE id = ? AND active = 1", (sid,)).fetchone()
+            if not row:
+                raise ValueError("Subcategory not found.")
+            cid = int(row["category_id"])
+            active_assets = conn.execute(
+                "SELECT id FROM assets WHERE subcategory_id = ? AND is_deleted = 0",
+                (sid,),
+            ).fetchall()
+            reassigned = 0
+            if active_assets:
+                if not clear_subcategory and (reassign_to_subcategory_id is None or int(reassign_to_subcategory_id) == sid):
+                    raise ValueError(
+                        f"Subcategory '{row['name']}' still contains {len(active_assets)} active asset(s). "
+                        "Select a target subcategory or choose to move them to the parent category directly."
+                    )
+                target_sid = None if clear_subcategory else int(reassign_to_subcategory_id)
+                target_label = "Parent category (no subcategory)"
+                if target_sid is not None:
+                    tsub = conn.execute(
+                        "SELECT id, name FROM asset_subcategories WHERE id = ? AND category_id = ? AND active = 1",
+                        (target_sid, cid),
+                    ).fetchone()
+                    if not tsub:
+                        raise ValueError("Target subcategory must belong to the same parent category.")
+                    target_label = str(tsub["name"])
+
+                conn.execute(
+                    "UPDATE assets SET subcategory_id = ?, updated_at = datetime('now') WHERE subcategory_id = ? AND is_deleted = 0",
+                    (target_sid, sid),
+                )
+                for a in active_assets:
+                    conn.execute(
+                        "INSERT INTO asset_history (asset_id, event_type, summary, actor) VALUES (?, 'SUBCATEGORY_REASSIGNED', ?, ?)",
+                        (int(a["id"]), f"Moved from subcategory '{row['name']}' to '{target_label}'", actor),
+                    )
+                reassigned = len(active_assets)
+
+            total_refs = int(conn.execute("SELECT COUNT(*) FROM assets WHERE subcategory_id = ?", (sid,)).fetchone()[0])
+            if total_refs == 0:
+                conn.execute("DELETE FROM asset_subcategories WHERE id = ?", (sid,))
+            else:
+                conn.execute("UPDATE asset_subcategories SET active = 0 WHERE id = ?", (sid,))
+            return {"reassigned": reassigned}
 
     def list_statuses(self, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE active = 1" if active_only else ""
@@ -95,7 +368,10 @@ class AssetRepository:
         """
         sql = """
             SELECT c.id AS cat_id, c.slug AS cat_slug, c.name AS cat_name, c.sort_order,
+                   c.is_system AS is_system, COALESCE(c.description, '') AS cat_desc,
+                   COALESCE(c.icon_text, '') AS icon_text,
                    sc.id AS sub_id, sc.slug AS sub_slug, sc.name AS sub_name,
+                   COALESCE(sc.description, '') AS sub_desc,
                    COUNT(a.id) AS sub_count
             FROM asset_categories c
             LEFT JOIN asset_subcategories sc ON sc.category_id = c.id AND sc.active = 1
@@ -127,6 +403,9 @@ class AssetRepository:
                     "id": cid,
                     "slug": str(r["cat_slug"]),
                     "name": str(r["cat_name"]),
+                    "is_system": int(r["is_system"]),
+                    "description": str(r["cat_desc"]),
+                    "icon_text": str(r["icon_text"]),
                     "count": ptots.get(cid, 0),
                     "subcategories": [],
                 }
@@ -138,6 +417,7 @@ class AssetRepository:
                         "id": int(r["sub_id"]),
                         "slug": str(r["sub_slug"]),
                         "name": str(r["sub_name"]),
+                        "description": str(r["sub_desc"]),
                         "count": int(r["sub_count"]),
                     }
                 )
@@ -220,9 +500,10 @@ class AssetRepository:
             q = f"%{search.strip()}%"
             where.append(
                 "(a.asset_tag LIKE ? OR a.manufacturer LIKE ? OR a.model LIKE ? OR a.serial_number LIKE ? "
-                "OR COALESCE(e.full_name,'') LIKE ? OR COALESCE(d.name,'') LIKE ? OR COALESCE(l.name,'') LIKE ? OR a.remarks LIKE ?)"
+                "OR COALESCE(e.full_name,'') LIKE ? OR COALESCE(e.employee_code,'') LIKE ? "
+                "OR COALESCE(d.name,'') LIKE ? OR COALESCE(l.name,'') LIKE ? OR a.remarks LIKE ?)"
             )
-            params.extend([q] * 8)
+            params.extend([q] * 9)
 
         limit_sql = f"LIMIT {int(limit)}" if limit else ""
         sql = f"""
@@ -233,7 +514,9 @@ class AssetRepository:
                    COALESCE(l.name, '') AS location_name,
                    COALESCE(e.full_name, '') AS employee_name,
                    COALESCE(e.employee_code, '') AS employee_code,
-                   COALESCE(s.name, '') AS supplier_name
+                   COALESCE(s.name, '') AS supplier_name,
+                   (SELECT COUNT(*) FROM asset_remarks ar WHERE ar.asset_id = a.id) AS remark_note_count,
+                   COALESCE((SELECT ar.note_text FROM asset_remarks ar WHERE ar.asset_id = a.id ORDER BY ar.id ASC LIMIT 1), '') AS first_remark_note
             FROM assets a
             JOIN asset_categories c ON c.id = a.category_id
             LEFT JOIN asset_subcategories sc ON sc.id = a.subcategory_id
@@ -248,6 +531,78 @@ class AssetRepository:
         with self.db.read_conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def search_asset_suggestions(
+        self,
+        query: str,
+        *,
+        category_slug: str = "",
+        subcategory_id: int | None = None,
+        limit: int | None = 5,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fast SQLite autocomplete suggestions across Asset ID, Serial, Make, Model, Employee, Code, Dept, Location."""
+        q = (query or "").strip()
+        if not q:
+            return [], 0
+        ql = q.lower()
+        like_any = f"%{ql}%"
+        like_prefix = f"{ql}%"
+
+        where = ["a.is_deleted = 0"]
+        params: list[Any] = []
+        if category_slug:
+            where.append("c.slug = ?")
+            params.append(category_slug)
+        if subcategory_id is not None:
+            where.append("a.subcategory_id = ?")
+            params.append(subcategory_id)
+
+        where.append(
+            "(LOWER(a.asset_tag) LIKE ? OR LOWER(a.serial_number) LIKE ? OR LOWER(a.manufacturer) LIKE ? "
+            "OR LOWER(a.model) LIKE ? OR LOWER(COALESCE(e.full_name,'')) LIKE ? OR LOWER(COALESCE(e.employee_code,'')) LIKE ? "
+            "OR LOWER(COALESCE(d.name,'')) LIKE ? OR LOWER(COALESCE(l.name,'')) LIKE ?)"
+        )
+        params.extend([like_any] * 8)
+
+        where_sql = " AND ".join(where)
+        cnt_sql = f"""
+            SELECT COUNT(*)
+            FROM assets a
+            JOIN asset_categories c ON c.id = a.category_id
+            LEFT JOIN employees e ON e.id = a.assigned_employee_id
+            LEFT JOIN departments d ON d.id = a.department_id
+            LEFT JOIN locations l ON l.id = a.location_id
+            WHERE {where_sql}
+        """
+        lim_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+        sql = f"""
+            SELECT a.id, a.asset_tag, a.serial_number, a.manufacturer, a.model, a.status,
+                   c.name AS category_name,
+                   COALESCE(e.full_name, '') AS employee_name,
+                   COALESCE(e.employee_code, '') AS employee_code,
+                   COALESCE(d.name, '') AS department_name,
+                   COALESCE(l.name, '') AS location_name
+            FROM assets a
+            JOIN asset_categories c ON c.id = a.category_id
+            LEFT JOIN employees e ON e.id = a.assigned_employee_id
+            LEFT JOIN departments d ON d.id = a.department_id
+            LEFT JOIN locations l ON l.id = a.location_id
+            WHERE {where_sql}
+            ORDER BY
+                CASE
+                    WHEN LOWER(a.asset_tag) LIKE ? THEN 0
+                    WHEN LOWER(a.serial_number) LIKE ? THEN 1
+                    WHEN LOWER(COALESCE(e.full_name,'')) LIKE ? THEN 2
+                    WHEN LOWER(COALESCE(e.employee_code,'')) LIKE ? THEN 3
+                    ELSE 4
+                END,
+                a.asset_tag COLLATE NOCASE
+            {lim_sql}
+        """
+        with self.db.read_conn() as conn:
+            total = int(conn.execute(cnt_sql, params).fetchone()[0])
+            rows = conn.execute(sql, [*params, like_prefix, like_prefix, like_prefix, like_prefix]).fetchall()
+            return [dict(r) for r in rows], total
+
     def get_asset(self, asset_id: int) -> dict[str, Any] | None:
         sql = """
             SELECT a.*,
@@ -257,7 +612,9 @@ class AssetRepository:
                    COALESCE(l.name, '') AS location_name,
                    COALESCE(e.full_name, '') AS employee_name,
                    COALESCE(e.employee_code, '') AS employee_code,
-                   COALESCE(s.name, '') AS supplier_name
+                   COALESCE(s.name, '') AS supplier_name,
+                   (SELECT COUNT(*) FROM asset_remarks ar WHERE ar.asset_id = a.id) AS remark_note_count,
+                   COALESCE((SELECT ar.note_text FROM asset_remarks ar WHERE ar.asset_id = a.id ORDER BY ar.id ASC LIMIT 1), '') AS first_remark_note
             FROM assets a
             JOIN asset_categories c ON c.id = a.category_id
             LEFT JOIN asset_subcategories sc ON sc.id = a.subcategory_id
@@ -337,8 +694,9 @@ class AssetRepository:
                 status, department_id, location_id, assigned_employee_id, supplier_id,
                 supply_order_no, purchase_date, install_date, purchase_value,
                 warranty_start_date, warranty_expiry_date, warranty_type, specs_json,
-                remarks, source_sheet, source_row, is_tag_pending, completeness_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                remarks, source_sheet, source_row, is_tag_pending, completeness_status,
+                remark_color, remark_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tag,
@@ -365,9 +723,22 @@ class AssetRepository:
                 rec.source_row,
                 1 if is_pending else 0,
                 comp,
+                rec.remark_color.strip().lower(),
+                rec.remark_source.strip(),
             ),
         )
         new_id = int(cur.lastrowid)
+        if rec.remarks.strip():
+            self.add_asset_remark_in_tx(
+                conn,
+                asset_id=new_id,
+                note_text=rec.remarks.strip(),
+                note_color=rec.remark_color or "neutral",
+                note_type="remark",
+                source_workbook=rec.remark_source.split("|", 1)[0].strip() if "|" in rec.remark_source else "",
+                source_sheet=rec.source_sheet.strip(),
+                source_row=rec.source_row,
+            )
         conn.execute(
             """
             INSERT INTO asset_history (asset_id, event_type, summary, new_value, actor, details_json)
@@ -382,6 +753,92 @@ class AssetRepository:
             ),
         )
         return new_id
+
+    def add_asset_remark_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        asset_id: int,
+        note_text: str,
+        note_color: str = "neutral",
+        note_type: str = "remark",
+        note_author: str = "",
+        source_workbook: str = "",
+        source_sheet: str = "",
+        source_cell: str = "",
+        source_row: int | None = None,
+    ) -> None:
+        clean = (note_text or "").strip()
+        if not clean:
+            return
+        color = (note_color or "neutral").strip().lower() or "neutral"
+        author = (note_author or "").strip()
+        existing = conn.execute(
+            """
+            SELECT id, source_cell, note_color, note_type, note_author, source_workbook, source_row
+            FROM asset_remarks
+            WHERE asset_id = ? AND note_text = ? AND source_sheet = ?
+            LIMIT 1
+            """,
+            (asset_id, clean, source_sheet),
+        ).fetchone()
+        if existing is not None:
+            new_cell = source_cell if (not existing["source_cell"] and source_cell) else existing["source_cell"]
+            new_color = color if (existing["note_color"] == "neutral" and color != "neutral") else existing["note_color"]
+            new_type = note_type if (existing["note_type"] == "remark" and note_type != "remark") else existing["note_type"]
+            new_author = author if (not existing["note_author"] and author) else existing["note_author"]
+            new_wb = source_workbook if (not existing["source_workbook"] and source_workbook) else existing["source_workbook"]
+            new_row = source_row if (existing["source_row"] is None and source_row is not None) else existing["source_row"]
+            if (
+                new_cell != existing["source_cell"]
+                or new_color != existing["note_color"]
+                or new_type != existing["note_type"]
+                or new_author != existing["note_author"]
+                or new_wb != existing["source_workbook"]
+                or new_row != existing["source_row"]
+            ):
+                conn.execute(
+                    """
+                    UPDATE asset_remarks
+                    SET source_cell = ?, note_color = ?, note_type = ?, note_author = ?,
+                        source_workbook = ?, source_row = ?
+                    WHERE id = ?
+                    """,
+                    (new_cell, new_color, new_type, new_author, new_wb, new_row, existing["id"]),
+                )
+            return
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO asset_remarks (
+                asset_id, note_text, note_color, note_type, note_author,
+                source_workbook, source_sheet, source_cell, source_row
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                asset_id,
+                clean,
+                color,
+                note_type,
+                author,
+                source_workbook,
+                source_sheet,
+                source_cell,
+                source_row,
+            ),
+        )
+
+    def list_asset_remarks(self, asset_id: int) -> list[dict[str, Any]]:
+        with self.db.read_conn() as conn:
+            try:
+                return [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM asset_remarks WHERE asset_id = ? ORDER BY id ASC",
+                        (asset_id,),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError:
+                return []
 
     def update_asset(self, rec: AssetRecord, actor: str = "Local Operator") -> None:
         if not rec.id:
@@ -422,6 +879,7 @@ class AssetRepository:
                     purchase_date = ?, install_date = ?, purchase_value = ?,
                     warranty_start_date = ?, warranty_expiry_date = ?, warranty_type = ?,
                     specs_json = ?, remarks = ?, is_tag_pending = ?, completeness_status = ?,
+                    remark_color = ?, remark_source = ?,
                     updated_at = datetime('now')
                 WHERE id = ?
                 """,
@@ -448,10 +906,23 @@ class AssetRepository:
                     rec.remarks.strip(),
                     1 if is_pending else 0,
                     comp,
+                    rec.remark_color.strip().lower(),
+                    rec.remark_source.strip(),
                     rec.id,
                 ),
             )
             old_status = str(prev["status"]) if prev else ""
+            if rec.remarks.strip():
+                self.add_asset_remark_in_tx(
+                    conn,
+                    asset_id=rec.id,
+                    note_text=rec.remarks.strip(),
+                    note_color=rec.remark_color or "neutral",
+                    note_type="remark",
+                    source_workbook=rec.remark_source.split("|", 1)[0].strip() if "|" in rec.remark_source else "",
+                    source_sheet=rec.source_sheet.strip(),
+                    source_row=rec.source_row,
+                )
             conn.execute(
                 """
                 INSERT INTO asset_history (asset_id, event_type, summary, old_value, new_value, actor)

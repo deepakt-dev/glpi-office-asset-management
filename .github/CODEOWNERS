@@ -1,0 +1,8 @@
+# Repository-level approval controls protecting official creator attribution
+# and About Application presentation on github.com/deepakt-dev/glpi-office-asset-management.
+
+/app_metadata/creator_credits.json @deepakt-dev
+/app/core/credits.py @deepakt-dev
+/app/ui/settings/settings_view.py @deepakt-dev
+/tests/test_creator_credits_protection.py @deepakt-dev
+/.github/CODEOWNERS @deepakt-dev

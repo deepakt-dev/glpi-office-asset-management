@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 
 from app.models.entities import AssetRecord, CATEGORY_SPEC_FIELDS
 from app.services.asset_service import AssetService
+from app.ui.assets.lifecycle_dialogs import format_employee_search_entry, make_org_query_callbacks
+from app.ui.widgets.searchable_combo import SearchableComboBox
 
 
 class AssetFormDialog(QDialog):
@@ -86,20 +88,49 @@ class AssetFormDialog(QDialog):
         for s in self.service.assets.list_statuses():
             self.status_combo.addItem(s["name"])
 
-        self.dept_combo = QComboBox()
-        self.dept_combo.addItem("-- Unassigned --", None)
+        self.dept_combo = SearchableComboBox(
+            placeholder="Search or enter Department...",
+            empty_text="No matching departments found",
+        )
+        self.dept_combo.addItem("-- Unassigned --", None, primary="-- Unassigned --")
         for d in self.service.org.list_departments(include_inactive=False):
-            self.dept_combo.addItem(d["name"], int(d["id"]))
+            self.dept_combo.addItem(d["name"], int(d["id"]), primary=str(d["name"]), secondary=str(d.get("code") or ""))
 
-        self.loc_combo = QComboBox()
-        self.loc_combo.addItem("-- Unspecified --", None)
+        self.loc_combo = SearchableComboBox(
+            placeholder="Search or enter Location...",
+            empty_text="No matching locations found",
+        )
+        self.loc_combo.addItem("-- Unspecified --", None, primary="-- Unspecified --")
         for l in self.service.org.list_locations(include_inactive=False):
-            self.loc_combo.addItem(l["name"], int(l["id"]))
+            self.loc_combo.addItem(l["name"], int(l["id"]), primary=str(l["name"]))
 
-        self.emp_combo = QComboBox()
-        self.emp_combo.addItem("-- Unassigned --", None)
+        self.emp_combo = SearchableComboBox(
+            placeholder="Enter Employee ID / Name...",
+            empty_text="No matching employees found",
+        )
+        self.emp_combo.addItem("-- Unassigned --", None, primary="-- Unassigned --")
         for e in self.service.org.list_employees():
-            self.emp_combo.addItem(e["full_name"], int(e["id"]))
+            item = format_employee_search_entry(e)
+            self.emp_combo.addItem(
+                item["label"],
+                item["data"],
+                primary=item["primary"],
+                secondary=item["secondary"],
+                search_text=item["search_text"],
+                popup_label=item["popup_label"],
+                meta=item["meta"],
+            )
+        q_emp, q_dept, q_loc = make_org_query_callbacks(
+            self.service.org,
+            emp_sentinel="-- Unassigned --",
+            dept_sentinel="-- Unassigned --",
+            loc_sentinel="-- Unspecified --",
+        )
+        self.emp_combo.set_query_fn(q_emp)
+        self.dept_combo.set_query_fn(q_dept)
+        self.loc_combo.set_query_fn(q_loc)
+        if not self.existing:
+            self.emp_combo.selectionChanged.connect(self._on_form_emp_changed)
 
         self.remarks_edit = QTextEdit()
         self.remarks_edit.setMaximumHeight(75)
@@ -189,7 +220,8 @@ class AssetFormDialog(QDialog):
         cat = self.cat_combo.currentData()
         if not cat:
             return
-        has_sub = bool(cat.get("has_subcategories"))
+        subs = self.service.assets.list_subcategories(category_id=int(cat["id"]))
+        has_sub = bool(cat.get("has_subcategories")) and len(subs) > 0
         self.subcat_combo.setVisible(has_sub)
         self.subcat_label.setVisible(has_sub)
         self.subcat_combo.blockSignals(True)
@@ -197,12 +229,21 @@ class AssetFormDialog(QDialog):
         self._subcat_slug_by_id.clear()
         if has_sub:
             self.subcat_combo.addItem("-- Select Subcategory --", None)
-            for sc in self.service.assets.list_subcategories(category_id=int(cat["id"])):
+            for sc in subs:
                 sid = int(sc["id"])
                 self._subcat_slug_by_id[sid] = str(sc.get("slug") or "")
                 self.subcat_combo.addItem(sc["name"], sid)
         self.subcat_combo.blockSignals(False)
         self._rebuild_specs_form()
+
+    def _on_form_emp_changed(self, emp_id: object) -> None:
+        if emp_id is None:
+            return
+        meta = self.emp_combo.currentMeta()
+        if self.dept_combo.currentData() is None and meta.get("department_id") is not None:
+            self.dept_combo.setCurrentData(int(meta["department_id"]))
+        if self.loc_combo.currentData() is None and meta.get("last_location_id") is not None:
+            self.loc_combo.setCurrentData(int(meta["last_location_id"]))
 
     def _rebuild_specs_form(self) -> None:
         cat = self.cat_combo.currentData()

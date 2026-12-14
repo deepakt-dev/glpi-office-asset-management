@@ -50,6 +50,13 @@ QTabWidget::pane { border: 1px solid #e2e8f0; background-color: #ffffff; border-
 QTabBar::tab { background: #e2e8f0; padding: 7px 14px; margin-right: 2px; border-top-left-radius: 5px; border-top-right-radius: 5px; }
 QTabBar::tab:selected { background: #ffffff; font-weight: 600; color: #1d4ed8; }
 QStatusBar { background-color: #ffffff; border-top: 1px solid #e2e8f0; color: #475569; }
+QListWidget#SearchSuggestionPopup {
+    background-color: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px; outline: none;
+}
+QListWidget#SearchSuggestionPopup::item { padding: 6px 8px; border-radius: 4px; }
+QListWidget#SearchSuggestionPopup::item:hover { background-color: #f1f5f9; }
+QListWidget#SearchSuggestionPopup::item:selected { background-color: #2563eb; color: #ffffff; }
+QPushButton#SearchDropBtn { padding: 0px; font-size: 11pt; }
 """
 
 DARK_QSS = """
@@ -98,6 +105,13 @@ QTabBar::tab:selected { background: #111827; font-weight: 600; color: #60a5fa; }
 QStatusBar { background-color: #111827; border-top: 1px solid #1f2937; color: #9ca3af; }
 QMenu { background-color: #1f2937; color: #f3f4f6; border: 1px solid #374151; }
 QMenu::item:selected { background-color: #2563eb; }
+QListWidget#SearchSuggestionPopup {
+    background-color: #1f2937; color: #f3f4f6; border: 1px solid #3b82f6; border-radius: 6px; padding: 4px; outline: none;
+}
+QListWidget#SearchSuggestionPopup::item { padding: 6px 8px; border-radius: 4px; }
+QListWidget#SearchSuggestionPopup::item:hover { background-color: #374151; }
+QListWidget#SearchSuggestionPopup::item:selected { background-color: #2563eb; color: #ffffff; }
+QPushButton#SearchDropBtn { padding: 0px; font-size: 11pt; }
 """
 
 

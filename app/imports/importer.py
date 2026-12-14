@@ -14,8 +14,10 @@ from app.database.repositories.asset_repo import AssetRepository
 from app.database.repositories.import_repo import ImportRepository
 from app.database.repositories.org_repo import OrgRepository
 from app.database.repositories.settings_repo import SettingsRepository
+from app.imports.journal import ImportJournalRecorder
 from app.imports.validator import ValidatedImportRow, export_validation_errors
 from app.models.entities import AssetRecord
+from app.services.backup_service import BackupError, BackupService
 
 
 class TransactionalImporter:
@@ -40,13 +42,33 @@ class TransactionalImporter:
         category_slug: str,
         validated_rows: list[ValidatedImportRow],
         retain_source_copy: bool = True,
+        create_auto_backup: bool = True,
         cleaning_report_path: str = "",
+        content_fingerprint: str = "",
         simulate_failure_at_row: int | None = None,  # Hook used cleanly in rollback tests
     ) -> dict[str, Any]:
         """
         Execute all valid rows in one SQLite transaction.
         Any failure rolls back all inserted assets and org entities cleanly.
         """
+        valid_rows = [r for r in validated_rows if r.is_valid and r.duplicate_action != "SKIP"]
+        rejected_rows = [r for r in validated_rows if not (r.is_valid and r.duplicate_action != "SKIP")]
+
+        if create_auto_backup and valid_rows and self.paths.db_path.exists():
+            safe_sheet = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (worksheet_name or "sheet"))[:32]
+            try:
+                BackupService(self.db, self.paths).create_backup(
+                    label=f"pre_single_sheet_{safe_sheet}",
+                    apply_retention=True,
+                    reason=f"Automatic pre-import backup (Single-Sheet: {source_file.name} [{worksheet_name}])",
+                )
+            except Exception as exc:
+                if isinstance(exc, BackupError):
+                    raise
+                raise BackupError(
+                    f"Single-sheet import aborted because its automatic safety backup could not be created/verified: {exc}"
+                ) from exc
+
         copied_path = ""
         if retain_source_copy and source_file.exists():
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -54,9 +76,6 @@ class TransactionalImporter:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source_file, dest)
             copied_path = str(dest)
-
-        valid_rows = [r for r in validated_rows if r.is_valid and r.duplicate_action != "SKIP"]
-        rejected_rows = [r for r in validated_rows if not (r.is_valid and r.duplicate_action != "SKIP")]
 
         err_report_path = ""
         if any(r.errors or r.warnings for r in validated_rows):
@@ -67,6 +86,7 @@ class TransactionalImporter:
         imported_count = 0
         row_logs: list[dict[str, Any]] = []
 
+        journal = ImportJournalRecorder()
         with self.db.transaction() as conn:
             cats = {
                 str(r["slug"]): int(r["id"])
@@ -97,44 +117,14 @@ class TransactionalImporter:
                     }
                     effective_sub = fallback_map.get(vr.category_slug, "")
                 if effective_sub:
-                    sub_key = (cat_id, effective_sub.lower())
-                    sub_id = subcats.get(sub_key)
-                    if sub_id is None:
-                        cur = conn.execute(
-                            "INSERT INTO asset_subcategories (category_id, slug, name, active) VALUES (?, ?, ?, 1)",
-                            (cat_id, effective_sub.lower().replace(" ", "_"), effective_sub),
-                        )
-                        sub_id = int(cur.lastrowid)
-                        subcats[sub_key] = sub_id
+                    sub_id = journal.tracked_get_or_create_subcategory(conn, subcats, cat_id, effective_sub)
 
-                dept_id = self.org.get_or_create_department(conn, vr.department)
-                loc_id = self.org.get_or_create_location(conn, vr.location)
-                sup_id = self.org.get_or_create_supplier(conn, vr.supplier)
-
-                emp_id: int | None = None
-                if vr.assigned_employee:
-                    erow = None
-                    if vr.employee_code:
-                        erow = conn.execute(
-                            "SELECT id FROM employees WHERE employee_code = ? COLLATE NOCASE LIMIT 1",
-                            (vr.employee_code,),
-                        ).fetchone()
-                    if erow is None:
-                        erow = conn.execute(
-                            "SELECT id FROM employees WHERE full_name = ? COLLATE NOCASE LIMIT 1",
-                            (vr.assigned_employee,),
-                        ).fetchone()
-                    if erow:
-                        emp_id = int(erow["id"])
-                    else:
-                        ecur = conn.execute(
-                            """
-                            INSERT INTO employees (employee_code, full_name, department_id, designation)
-                            VALUES (?, ?, ?, ?)
-                            """,
-                            (vr.employee_code, vr.assigned_employee, dept_id, vr.designation),
-                        )
-                        emp_id = int(ecur.lastrowid)
+                dept_id = journal.tracked_get_or_create_department(conn, self.org, vr.department)
+                loc_id = journal.tracked_get_or_create_location(conn, self.org, vr.location)
+                sup_id = journal.tracked_get_or_create_supplier(conn, self.org, vr.supplier)
+                emp_id = journal.tracked_get_or_create_employee(
+                    conn, vr.assigned_employee, vr.employee_code, dept_id, vr.designation
+                )
 
                 existing_asset = None
                 if not vr.is_tag_pending and vr.asset_tag:
@@ -161,18 +151,31 @@ class TransactionalImporter:
                     if emp_id and existing_asset["assigned_employee_id"] is None:
                         updates["assigned_employee_id"] = emp_id
                         updates["status"] = "Assigned"
-                        conn.execute(
-                            """
-                            INSERT INTO assignments (asset_id, employee_id, department_id, location_id, assigned_date, notes, is_active)
-                            VALUES (?, ?, ?, ?, date('now'), ?, 1)
-                            """,
-                            (asset_id, emp_id, dept_id, loc_id, f"Linked via {worksheet_name} row {vr.source_row_number}"),
+                        journal.tracked_insert_assignment(
+                            conn,
+                            asset_id,
+                            emp_id,
+                            dept_id,
+                            loc_id,
+                            f"Linked via {worksheet_name} row {vr.source_row_number}",
                         )
+                    if vr.remark_color and vr.remark_color != "neutral" and str(existing_asset["remark_color"] or "") in ("", "neutral"):
+                        updates["remark_color"] = vr.remark_color
                     if updates:
-                        set_clause = ", ".join(f"{k} = ?" for k in updates) + ", updated_at = datetime('now')"
-                        conn.execute(
-                            f"UPDATE assets SET {set_clause} WHERE id = ?",
-                            (*updates.values(), asset_id),
+                        journal.tracked_update_asset(conn, asset_id, updates)
+                    for cn in vr.cell_notes:
+                        journal.tracked_add_remark(
+                            conn,
+                            self.assets,
+                            asset_id=asset_id,
+                            note_text=cn["note_text"],
+                            note_color=cn["note_color"],
+                            note_type=cn["note_type"],
+                            note_author=cn.get("note_author", ""),
+                            source_workbook=source_file.name,
+                            source_sheet=worksheet_name,
+                            source_cell=cn["source_cell"],
+                            source_row=cn["source_row"],
                         )
                     imported_count += 1
                     row_logs.append({
@@ -210,15 +213,32 @@ class TransactionalImporter:
                     source_row=vr.source_row_number,
                     is_tag_pending=vr.is_tag_pending,
                     completeness_status=vr.completeness_status,
+                    remark_color=vr.remark_color,
+                    remark_source=f"{source_file.name} | {worksheet_name} row {vr.source_row_number}" if vr.remarks else "",
                 )
-                asset_id = self.assets.insert_asset_in_tx(conn, rec, actor=f"Import:{source_file.name}")
+                asset_id = journal.tracked_insert_asset(conn, self.assets, rec, actor=f"Import:{source_file.name}")
+                for cn in vr.cell_notes:
+                    journal.tracked_add_remark(
+                        conn,
+                        self.assets,
+                        asset_id=asset_id,
+                        note_text=cn["note_text"],
+                        note_color=cn["note_color"],
+                        note_type=cn["note_type"],
+                        note_author=cn.get("note_author", ""),
+                        source_workbook=source_file.name,
+                        source_sheet=worksheet_name,
+                        source_cell=cn["source_cell"],
+                        source_row=cn["source_row"],
+                    )
                 if emp_id:
-                    conn.execute(
-                        """
-                        INSERT INTO assignments (asset_id, employee_id, department_id, location_id, assigned_date, notes, is_active)
-                        VALUES (?, ?, ?, ?, date('now'), ?, 1)
-                        """,
-                        (asset_id, emp_id, dept_id, loc_id, f"Imported from {worksheet_name} row {vr.source_row_number}"),
+                    journal.tracked_insert_assignment(
+                        conn,
+                        asset_id,
+                        emp_id,
+                        dept_id,
+                        loc_id,
+                        f"Imported from {worksheet_name} row {vr.source_row_number}",
                     )
                 imported_count += 1
                 row_logs.append({
@@ -252,6 +272,7 @@ class TransactionalImporter:
                 original_filename=source_file.name,
                 copied_source_path=copied_path,
                 file_sha256=file_sha256,
+                content_fingerprint=content_fingerprint,
                 worksheet_name=worksheet_name,
                 profile_id=profile_id,
                 profile_name=profile_name,
@@ -265,6 +286,7 @@ class TransactionalImporter:
                 cleaning_report_path=cleaning_report_path,
             )
             self.imports.record_import_rows(conn, batch_id, row_logs)
+            journal.flush(conn, batch_id)
 
         self.settings.log_audit(
             "import_batch",

@@ -12,7 +12,7 @@ from app.services.dashboard_service import DashboardService
 
 
 def test_migrations_and_reference_seeds(app_env):
-    assert app_env["schema_version"] == 4
+    assert app_env["schema_version"] == 12
     svc = app_env["service"]
 
     cats = svc.assets.list_categories()
@@ -21,6 +21,7 @@ def test_migrations_and_reference_seeds(app_env):
         "computers",
         "printing_scanning",
         "peripherals",
+        "storage_devices",
         "networking",
         "power_equipment",
         "other_equipment",
@@ -31,10 +32,10 @@ def test_migrations_and_reference_seeds(app_env):
     assert {s["name"] for s in subs} == {name for _, name in PERIPHERAL_SUBCATEGORIES}
 
     statuses = {s["name"] for s in svc.assets.list_statuses()}
-    assert statuses == {"Available", "Assigned", "Under Repair", "Retired", "Lost"}
+    assert statuses == {"Available", "Assigned", "Retired", "Lost"}
 
     # Re-running migrations is idempotent
-    assert run_migrations(app_env["db"]) == 4
+    assert run_migrations(app_env["db"]) == 12
 
 
 def test_asset_crud_unique_tag_and_category_separation(app_env):

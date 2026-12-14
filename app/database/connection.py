@@ -40,8 +40,10 @@ class DatabaseManager:
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
-        """Context manager for read-only / auto-closed queries."""
-        conn = self.connect()
+        """Context manager for fast read-only queries without redundant WAL write pragmas."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;")
         try:
             yield conn
         finally:

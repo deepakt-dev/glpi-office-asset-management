@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from datetime import datetime
 from pathlib import Path
@@ -43,6 +44,11 @@ from app.imports.column_mapper import (
 )
 from app.imports.duplicate_detector import detect_duplicates
 from app.imports.importer import TransactionalImporter
+from app.imports.notes_sync import (
+    NotesSyncPlan,
+    NotesSyncUnsupportedFileError,
+    analyse_notes_sync,
+)
 from app.imports.user_detail_parser import expand_user_detail_sheet, is_wide_allocation_sheet
 from app.imports.validator import ValidatedImportRow, export_validation_errors, validate_mapped_rows
 from app.imports.workbook_pipeline import (
@@ -51,7 +57,16 @@ from app.imports.workbook_pipeline import (
     execute_workbook_pipeline,
 )
 from app.models.entities import compute_completeness_status
-from app.imports.workbook_analyser import SheetMetadata, WorkbookAnalysis, analyse_file, extract_sheet_table
+from app.ui.imports.notes_sync_dialog import NotesSyncDialog
+from app.ui.widgets.remark_indicator import get_status_remark_indicator, make_status_remark_dot_icon
+from app.imports.workbook_analyser import (
+    EncryptedWorkbookError,
+    InvalidWorkbookPasswordError,
+    SheetMetadata,
+    WorkbookAnalysis,
+    analyse_file,
+    extract_sheet_table,
+)
 from app.ui.imports.cleaning_review_dialog import CleaningReviewDialog
 
 
@@ -63,12 +78,14 @@ class ImportWizardView(QWidget):
         db: DatabaseManager,
         paths: AppPaths,
         on_import_completed: Callable[[], None] | None = None,
+        on_view_previous_import: Callable[[int], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.db = db
         self.paths = paths
         self.on_import_completed = on_import_completed
+        self.on_view_previous_import = on_view_previous_import
         self.assets_repo = AssetRepository(db)
         self.import_repo = ImportRepository(db)
         self.settings_repo = SettingsRepository(db)
@@ -98,16 +115,38 @@ class ImportWizardView(QWidget):
         root.addWidget(t)
         root.addWidget(sub)
 
-        # Stage 1: File selection
+        # Stage 1: Import Mode + Prominent Upload Inventory button
         fbar = QHBoxLayout()
+        fbar.addWidget(QLabel("Import Mode:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Monthly Update (Compare & Update)", "Monthly Update")
+        self.mode_combo.addItem("Full Import (Complete Workbook)", "Full Import")
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        fbar.addWidget(self.mode_combo)
+
+        self._snapshot_chk = QCheckBox("Complete Snapshot (flag missing)")
+        self._snapshot_chk.setToolTip("When checked in Monthly Update mode, assets absent from this file are flagged for review only (never deleted).")
+        fbar.addWidget(self._snapshot_chk)
+
         self.file_edit = QLineEdit()
         self.file_edit.setReadOnly(True)
         self.file_edit.setPlaceholderText("Select a .xlsx or .csv file (.xlsm macros are blocked)...")
-        browse_btn = QPushButton("Browse File...")
+        browse_btn = QPushButton("Upload Inventory...")
         browse_btn.setProperty("primary", "true")
         browse_btn.clicked.connect(self._browse_file)
+        self._remove_btn = QPushButton("Remove File")
+        self._remove_btn.setToolTip("Clear the pending file, preview, and temporary workbook data without modifying the database.")
+        self._remove_btn.setEnabled(False)
+        self._remove_btn.clicked.connect(self.clear_pending_upload)
+        self._sync_notes_btn = QPushButton("Sync Excel Notes...")
+        self._sync_notes_btn.setToolTip(
+            "Synchronise Excel cell Notes and Threaded Comments into existing assets without reimporting inventory."
+        )
+        self._sync_notes_btn.clicked.connect(self._sync_excel_notes)
         fbar.addWidget(self.file_edit, 1)
         fbar.addWidget(browse_btn)
+        fbar.addWidget(self._remove_btn)
+        fbar.addWidget(self._sync_notes_btn)
         root.addLayout(fbar)
 
         self._warn_lbl = QLabel("")
@@ -156,7 +195,7 @@ class ImportWizardView(QWidget):
         clean_btn.clicked.connect(self._open_cleaning_review)
         val_btn = QPushButton("Validate && Detect Duplicates")
         val_btn.clicked.connect(self._validate_and_preview)
-        self._auto_import_btn = QPushButton("Auto-Import Entire Workbook")
+        self._auto_import_btn = QPushButton("Confirm && Import Safe Records")
         self._auto_import_btn.setProperty("primary", "true")
         self._auto_import_btn.setEnabled(False)
         self._auto_import_btn.clicked.connect(self._execute_whole_workbook_import)
@@ -209,11 +248,11 @@ class ImportWizardView(QWidget):
         v_top.addWidget(self._val_filter_combo)
         vl.addLayout(v_top)
 
-        self._val_tbl = QTableWidget(0, 13)
+        self._val_tbl = QTableWidget(0, 14)
         self._val_tbl.setHorizontalHeaderLabels([
             "Row", "Asset ID", "Device Category", "Manufacturer", "Model", "Serial Number",
             "Employee", "Department", "Location", "Completeness", "Import Status",
-            "Conflict Action", "Warnings / Errors",
+            "Conflict Action", "Remarks", "Warnings / Errors",
         ])
         self._val_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self._val_tbl.horizontalHeader().setStretchLastSection(True)
@@ -223,7 +262,7 @@ class ImportWizardView(QWidget):
 
         imp_bar = QHBoxLayout()
         self._retain_chk = QCheckBox("Retain local copy of source file in AppData import_copies")
-        self._retain_chk.setChecked(True)
+        self._retain_chk.setChecked(False)
         imp_bar.addWidget(self._retain_chk)
         imp_bar.addStretch(1)
         err_btn = QPushButton("Export Row-Level Error Report (CSV)")
@@ -275,17 +314,149 @@ class ImportWizardView(QWidget):
             return
         self.load_workbook(Path(fpath))
 
-    def load_workbook(self, path: Path) -> None:
-        try:
-            analysis = analyse_file(path)
-        except Exception as exc:
-            QMessageBox.critical(self, "File Validation Error", str(exc))
-            return
+    def _on_mode_changed(self) -> None:
+        is_monthly = (self.mode_combo.currentData() == "Monthly Update")
+        self._snapshot_chk.setVisible(is_monthly)
+        if self._analysis is not None:
+            self._recompute_workbook_plan()
+
+    def clear_pending_upload(self) -> None:
+        """
+        Safely remove a pending upload before commit: clear selected file, previews,
+        validation rows, temporary workbook data, and decrypted references without touching SQLite.
+        """
+        self._analysis = None
+        self._workbook_plan = None
+        self._current_sheet = None
+        self._headers = []
+        self._data_rows = []
+        self._validated_rows = []
+        self._mapping_combos.clear()
+        self._active_profile_id = None
+        self._active_profile_name = ""
+        self._last_cleaning_path = ""
+
+        self.file_edit.clear()
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.blockSignals(False)
+        self._prev_tbl.setRowCount(0)
+        self._prev_tbl.setColumnCount(0)
+        self._map_tbl.setRowCount(0)
+        self._val_tbl.setRowCount(0)
+        self._warn_lbl.setText("")
+        self._summary_lbl.setText("Run 'Validate & Detect Duplicates' to review ready, incomplete, and flagged rows before importing.")
+        self._confirm_btn.setEnabled(False)
+        self._auto_import_btn.setEnabled(False)
+        self._remove_btn.setEnabled(False)
+        gc.collect()
+
+    def _confirm_duplicate_upload(self, matches: dict[str, Any], filename: str) -> str:
+        """
+        Warn user when an uploaded file matches a previously imported SHA-256 or normalized content fingerprint.
+        Returns 'continue' | 'cancel' | 'view:<batch_id>'.
+        """
+        exact = matches.get("exact_matches") or []
+        content = matches.get("content_matches") or []
+        prev = exact[0] if exact else content[0]
+        is_exact = bool(exact)
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Duplicate Upload Detected" if is_exact else "Similar Workbook Content Detected")
+
+        prev_status = str(prev.get("status") or "")
+        undone_note = ""
+        if prev_status in ("Undone", "Partially Undone"):
+            undone_note = f"\nNote: Previous import was {prev_status} ({prev.get('undone_at') or ''}). Re-importing requires explicit confirmation."
+
+        kind_txt = (
+            "An identical file (exact SHA-256 fingerprint match, including renamed copies) was already uploaded:"
+            if is_exact
+            else "A file with identical normalized sheet content (different file metadata/formatting) was previously imported:"
+        )
+        box.setText(
+            f"{kind_txt}\n\n"
+            f"• Uploaded File: {filename}\n"
+            f"• Previous Filename: {prev.get('original_filename', '')}\n"
+            f"• Previous Import Date & Time: {prev.get('imported_at', '')}\n"
+            f"• Previous Import Mode: {prev.get('import_mode') or 'Full Import'}\n"
+            f"• Previous Status: {prev_status}"
+            f"{undone_note}"
+        )
+        btn_view = box.addButton("View Previous Import", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = box.addButton("Cancel Upload", QMessageBox.ButtonRole.RejectRole)
+        btn_continue = box.addButton("Continue Intentionally", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(btn_cancel)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_view:
+            return f"view:{int(prev['id'])}"
+        if clicked is btn_continue:
+            return "continue"
+        return "cancel"
+
+    def load_workbook(
+        self, path: Path, password: str | None = None, *, skip_duplicate_prompt: bool = False
+    ) -> None:
+        pwd = password
+        analysis: WorkbookAnalysis | None = None
+        while True:
+            try:
+                analysis = analyse_file(path, password=pwd)
+                break
+            except EncryptedWorkbookError:
+                entered, ok = QInputDialog.getText(
+                    self,
+                    "Encrypted Excel Workbook",
+                    f"'{path.name}' is password-protected.\nEnter the file-opening password (never saved):",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return
+                pwd = entered
+            except InvalidWorkbookPasswordError as exc:
+                QMessageBox.warning(self, "Incorrect Password", str(exc))
+                entered, ok = QInputDialog.getText(
+                    self,
+                    "Retry Workbook Password",
+                    f"Incorrect password for '{path.name}'.\nPlease re-enter password:",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return
+                pwd = entered
+            except Exception as exc:
+                QMessageBox.critical(self, "File Validation Error", str(exc))
+                return
+
+        assert analysis is not None
+        pwd = None  # Never keep workbook password in memory beyond analysis
+
+        if not skip_duplicate_prompt:
+            matches = self.import_repo.find_previous_uploads(
+                analysis.file_sha256, analysis.content_fingerprint
+            )
+            if matches["exact_matches"] or matches["content_matches"]:
+                choice = self._confirm_duplicate_upload(matches, path.name)
+                if choice == "cancel":
+                    analysis = None
+                    self.clear_pending_upload()
+                    return
+                if choice.startswith("view:"):
+                    bid = int(choice.split(":", 1)[1])
+                    analysis = None
+                    self.clear_pending_upload()
+                    if self.on_view_previous_import:
+                        self.on_view_previous_import(bid)
+                    return
 
         self._analysis = analysis
         self.file_edit.setText(str(path))
         self._validated_rows.clear()
         self._confirm_btn.setEnabled(False)
+        self._remove_btn.setEnabled(True)
 
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
@@ -295,31 +466,62 @@ class ImportWizardView(QWidget):
         if analysis.sheets:
             self._on_sheet_changed()
 
+        self._recompute_workbook_plan()
+
+    def _known_category_maps(self) -> tuple[dict[str, str], dict[str, list[tuple[str, str]]]]:
         cats = self.assets_repo.list_categories(active_only=True)
-        known_cats = {}
+        known_cats: dict[str, str] = {}
         for c in cats:
             known_cats[c["slug"].lower()] = c["slug"]
             known_cats[c["name"].lower()] = c["slug"]
+        known_subs: dict[str, list[tuple[str, str]]] = {}
+        for sc in self.assets_repo.list_subcategories(active_only=True):
+            pair = (str(sc["category_slug"]), str(sc["name"]))
+            known_subs.setdefault(str(sc["name"]).strip().lower(), []).append(pair)
+            known_subs.setdefault(str(sc["slug"]).strip().lower(), []).append(pair)
+        return known_cats, known_subs
+
+    def _recompute_workbook_plan(self) -> None:
+        if not self._analysis:
+            return
+        known_cats, known_subs = self._known_category_maps()
         existing_tags, existing_serials = self.assets_repo.get_existing_keys()
+        existing_by_tag = {
+            str(a["asset_tag"]).strip().upper(): a
+            for a in self.assets_repo.list_assets()
+            if a.get("asset_tag")
+        }
+        mode = self.mode_combo.currentData() or "Full Import"
         plan = analyse_workbook_pipeline(
-            analysis,
+            self._analysis,
             known_categories=known_cats,
+            known_subcategories=known_subs,
             existing_tags=existing_tags,
             existing_serials=existing_serials,
+            existing_assets_by_tag=existing_by_tag,
+            import_mode=mode,
+            is_complete_snapshot=(mode == "Monthly Update" and self._snapshot_chk.isChecked()),
             date_rule=self.date_rule_combo.currentText(),
         )
         self._workbook_plan: WorkbookPipelinePlan | None = plan
         self._auto_import_btn.setEnabled(
-            plan.total_physical_importable > 0 or plan.total_assignments_matched > 0
+            plan.total_physical_importable > 0
+            or plan.total_assignments_matched > 0
+            or plan.total_notes_to_sync > 0
+        )
+        snap_msg = (
+            f" • Missing from snapshot: {len(plan.missing_from_snapshot_tags)}"
+            if plan.missing_from_snapshot_tags
+            else ""
         )
         self._warn_lbl.setText(
-            f"Auto-Analysed {len(analysis.sheets)} sheet(s): "
-            f"{plan.total_physical_importable} physical asset(s) ready "
-            f"({plan.total_incomplete} incomplete, {plan.total_uncategorized} uncategorized) • "
-            f"{plan.unique_employees} employee(s) • "
-            f"{plan.total_assignments_matched} matched assignment(s) • "
-            f"{plan.total_assignments_unmatched} unmatched ref(s) • "
-            f"{plan.total_duplicates_skipped} duplicate(s) skipped"
+            f"[{mode}] Auto-Analysed {len(self._analysis.sheets)} sheet(s): "
+            f"New: {plan.total_new_assets} • Updated: {plan.total_updated_assets} • "
+            f"Notes/Comments: {plan.total_notes_to_sync} • "
+            f"Incomplete: {plan.total_incomplete} • Uncategorized: {plan.total_uncategorized} • "
+            f"Employees: {plan.unique_employees} • Matched Assign: {plan.total_assignments_matched} • "
+            f"Unmatched Refs: {plan.total_assignments_unmatched} • Dups Skipped: {plan.total_duplicates_skipped} • "
+            f"Rejected: {plan.total_rejected_rows}{snap_msg}"
         )
 
     def _on_sheet_changed(self) -> None:
@@ -380,7 +582,7 @@ class ImportWizardView(QWidget):
         self._map_tbl.setRowCount(len(headers))
         for idx, h in enumerate(headers):
             self._map_tbl.setItem(idx, 0, QTableWidgetItem(h or f"(Column {idx + 1})"))
-            samples = " | ".join(r[1][idx] for r in rows[:2] if idx < len(r[1]) and r[1][idx])
+            samples = " · ".join(r[1][idx] for r in rows[:2] if idx < len(r[1]) and r[1][idx])
             self._map_tbl.setItem(idx, 1, QTableWidgetItem(samples[:120]))
             cb = QComboBox()
             for fk, flbl in TARGET_FIELDS:
@@ -467,11 +669,7 @@ class ImportWizardView(QWidget):
         if not self._analysis or not self._data_rows:
             QMessageBox.warning(self, "No File", "Please select a workbook and worksheet first.")
             return
-        cats = self.assets_repo.list_categories(active_only=True)
-        known_cats = {}
-        for c in cats:
-            known_cats[c["slug"].lower()] = c["slug"]
-            known_cats[c["name"].lower()] = c["slug"]
+        known_cats, known_subs = self._known_category_maps()
 
         validated = validate_mapped_rows(
             headers=self._headers,
@@ -480,11 +678,19 @@ class ImportWizardView(QWidget):
             default_category_slug=self.cat_combo.currentData() or "",
             default_subcategory_name=self.subcat_combo.currentData() or "",
             known_categories=known_cats,
+            known_subcategories=known_subs,
             date_rule=self.date_rule_combo.currentText(),
             sheet_name=self._current_sheet.name if self._current_sheet else "",
+            cell_styles=self._current_sheet.cell_styles if self._current_sheet else None,
+            cell_notes_map=self._current_sheet.cell_notes_map if self._current_sheet else None,
         )
         existing_tags, existing_serials = self.assets_repo.get_existing_keys()
-        detect_duplicates(validated, existing_tags, existing_serials)
+        existing_tag_serials = {
+            str(a["asset_tag"]).strip().upper(): str(a["serial_number"] or "").strip().upper()
+            for a in self.assets_repo.list_assets()
+            if a.get("asset_tag")
+        }
+        detect_duplicates(validated, existing_tags, existing_serials, existing_tag_serials=existing_tag_serials)
         self._validated_rows = validated
 
         self._update_validation_summary()
@@ -526,7 +732,7 @@ class ImportWizardView(QWidget):
                 8: r.location,
                 9: r.completeness_status,
                 10: r.import_status,
-                12: "; ".join(r.errors + r.warnings),
+                13: "; ".join(r.errors + r.warnings),
             }
             for col_idx, txt in vals.items():
                 item = QTableWidgetItem(txt)
@@ -535,6 +741,30 @@ class ImportWizardView(QWidget):
                 if col_idx not in editable_cols:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._val_tbl.setItem(row_idx, col_idx, item)
+
+            # Remarks & Excel Notes: status-based Green (Available) / Red (Assigned/Retired) dot only when text/note exists
+            rem_txt = r.remarks.strip()
+            note_cnt = len(r.cell_notes)
+            has_rem = bool(rem_txt or note_cnt)
+            disp = (rem_txt[:36] + ("..." if len(rem_txt) > 36 else "")) if rem_txt else ""
+            if note_cnt > 1:
+                disp = f"{disp} (+{note_cnt - 1})" if disp else f"({note_cnt} Notes)"
+            rem_item = QTableWidgetItem(disp)
+            if has_rem:
+                ind = get_status_remark_indicator(r.status, has_remark=True)
+                if ind is not None:
+                    icon = make_status_remark_dot_icon(r.status, has_remark=True)
+                    if icon is not None:
+                        rem_item.setIcon(icon)
+                tip_lines = [f"[{ind[2]}]"] if ind else []
+                for cn in r.cell_notes:
+                    auth = f" ({cn['note_author']})" if cn.get("note_author") else ""
+                    tip_lines.append(f"{cn.get('source_cell', '')}{auth}: {cn.get('note_text', '')}")
+                if not r.cell_notes and rem_txt:
+                    tip_lines.append(rem_txt)
+                rem_item.setToolTip("\n".join(tip_lines))
+            rem_item.setFlags(rem_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._val_tbl.setItem(row_idx, 12, rem_item)
 
             # Inline Category Dropdown
             cat_cb = QComboBox()
@@ -660,6 +890,7 @@ class ImportWizardView(QWidget):
                 validated_rows=self._validated_rows,
                 retain_source_copy=self._retain_chk.isChecked(),
                 cleaning_report_path=self._last_cleaning_path,
+                content_fingerprint=self._analysis.content_fingerprint,
             )
             self._confirm_btn.setEnabled(False)
             QMessageBox.information(
@@ -688,6 +919,7 @@ class ImportWizardView(QWidget):
             f"• USER DETAIL Assignments Matched: {plan.total_assignments_matched}\n"
             f"• Unmatched References Retained for Review: {plan.total_assignments_unmatched}\n"
             f"• Exact Duplicates Safely Skipped: {plan.total_duplicates_skipped}\n"
+            f"• Excel Notes / Comments to Sync: {plan.total_notes_to_sync}\n"
             f"• IP / MAC Enrichment Matches: {plan.total_enrichment_matched}",
         )
         if ans != QMessageBox.StandardButton.Yes:
@@ -705,6 +937,8 @@ class ImportWizardView(QWidget):
                 "Whole-Workbook Import Complete",
                 f"Batch #{res['batch_id']} committed.\n"
                 f"• Physical Assets Imported: {res['imported_assets']}\n"
+                f"• Existing Assets Updated: {res.get('updated_assets', 0)}\n"
+                f"• Excel Notes / Comments Synced: {res.get('notes_synced', 0)}\n"
                 f"• Assignments Matched: {res['matched_assignments']}\n"
                 f"• Unmatched Refs Retained: {res['unmatched_assignments']}\n"
                 f"• IP/MAC Enriched: {res['enriched_assets']}\n"
@@ -714,3 +948,79 @@ class ImportWizardView(QWidget):
                 self.on_import_completed()
         except Exception as exc:
             QMessageBox.critical(self, "Workbook Import Rolled Back", f"Import failed and rolled back cleanly:\n{exc}")
+
+    def _sync_excel_notes(self) -> None:
+        """Let the user choose a .xlsx workbook (or use current pending .xlsx) and sync Excel Notes only."""
+        default_dir = ""
+        cur_txt = self.file_edit.text().strip()
+        if cur_txt:
+            cur_p = Path(cur_txt)
+            if cur_p.exists():
+                default_dir = str(cur_p)
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Excel Workbook for Notes Synchronisation",
+            default_dir,
+            "Excel Workbooks (*.xlsx);;All Files (*)",
+        )
+        if not fpath:
+            return
+        self.open_notes_sync_for_file(Path(fpath))
+
+    def open_notes_sync_for_file(self, path: Path, password: str | None = None) -> dict[str, Any] | None:
+        """Inspect an .xlsx file for cell Notes/Comments and show preview/confirm dialog."""
+        pwd = password
+        plan: NotesSyncPlan | None = None
+        while True:
+            try:
+                plan = analyse_notes_sync(path, self.db, password=pwd)
+                break
+            except NotesSyncUnsupportedFileError as exc:
+                QMessageBox.information(self, "Excel Notes Sync Not Available", str(exc))
+                return None
+            except EncryptedWorkbookError:
+                entered, ok = QInputDialog.getText(
+                    self,
+                    "Encrypted Excel Workbook",
+                    f"'{path.name}' is password-protected.\nEnter the file-opening password (never saved):",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return None
+                pwd = entered
+            except InvalidWorkbookPasswordError as exc:
+                QMessageBox.warning(self, "Incorrect Password", str(exc))
+                entered, ok = QInputDialog.getText(
+                    self,
+                    "Retry Workbook Password",
+                    f"Incorrect password for '{path.name}'.\nPlease re-enter password:",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return None
+                pwd = entered
+            except Exception as exc:
+                QMessageBox.critical(self, "Excel Notes Inspection Failed", str(exc))
+                return None
+
+        assert plan is not None
+        pwd = None
+
+        dlg = NotesSyncDialog(self.db, self.paths, plan, parent=self)
+        if dlg.exec() != dlg.DialogCode.Accepted or not dlg.sync_result:
+            return None
+
+        res = dlg.sync_result
+        QMessageBox.information(
+            self,
+            "Excel Notes Synchronised",
+            f"Notes synchronisation completed for {res['filename']}.\n"
+            f"• Total Notes Found: {res['total_notes_found']}\n"
+            f"• New Notes Synchronised: {res['notes_inserted']}\n"
+            f"• Updated Notes: {res['notes_updated']}\n"
+            f"• Duplicate / Already Synced Skipped: {res['notes_skipped_duplicates']}\n"
+            f"• Unmatched Notes Skipped: {res['notes_unmatched_skipped']}",
+        )
+        if self.on_import_completed:
+            self.on_import_completed()
+        return res

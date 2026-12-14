@@ -28,12 +28,10 @@ REPORT_TYPES: list[tuple[str, str]] = [
     ("employee_assignments", "Employee-Wise Assignments"),
     ("available", "Available Assets"),
     ("assigned", "Assigned Assets"),
-    ("under_repair", "Under-Repair Assets"),
     ("retired_lost", "Retired & Lost Assets"),
     ("warranty_expirations", "Upcoming & Expired Warranties"),
     ("purchase_values", "Purchase Values Report"),
     ("assignment_history", "Assignment & Transfer History"),
-    ("repair_history", "Repair History"),
     ("import_history", "Import History"),
 ]
 
@@ -52,6 +50,7 @@ class ReportService:
         report_key: str,
         *,
         department_id: int | None = None,
+        category_slug: str = "",
         status: str = "",
         search: str = "",
         warranty_days: int = 90,
@@ -79,7 +78,7 @@ class ReportService:
                 "scanners": "scanners",
                 "ups": "ups",
             }
-            cat_slug = "peripherals" if report_key == "peripherals" else ""
+            cat_slug = category_slug or ("peripherals" if report_key == "peripherals" else "")
             sub_slug = sub_slug_map.get(report_key, "")
             st_filter = status
             if report_key == "available":
@@ -125,7 +124,8 @@ class ReportService:
                            SUM(CASE WHEN a.status IN ('Retired','Lost') THEN 1 ELSE 0 END) AS retired_lost
                     FROM asset_categories c
                     LEFT JOIN assets a ON a.category_id = c.id AND a.is_deleted = 0
-                    GROUP BY c.id ORDER BY c.sort_order
+                    WHERE c.active = 1
+                    GROUP BY c.id ORDER BY c.sort_order, c.id
                     """
                 ).fetchall()
             headers = ["Category", "Total", "Available", "Assigned", "Under Repair", "Retired / Lost"]

@@ -98,10 +98,10 @@ def test_v1_to_v2_migration_preserves_all_assets_and_relations(tmp_path: Path):
             (lap_aid,),
         )
 
-    # Run v2+v3+v4 migrations
+    # Run v2..v12 migrations
     ver = run_migrations(db)
-    assert ver == 4
-    assert run_migrations(db) == 4  # idempotent
+    assert ver == 12
+    assert run_migrations(db) == 12  # idempotent
 
     repo = AssetRepository(db)
     all_assets = repo.list_assets()
@@ -119,8 +119,10 @@ def test_v1_to_v2_migration_preserves_all_assets_and_relations(tmp_path: Path):
     assert by_tag["SCR-001"]["subcategory_name"] == "Scanners"
     assert by_tag["UPS-001"]["category_slug"] == "power_equipment"
     assert by_tag["UPS-001"]["subcategory_name"] == "UPS"
-    assert by_tag["HDD-001"]["subcategory_name"] == "External HDDs / SSDs"
-    assert by_tag["SSD-001"]["subcategory_name"] == "External HDDs / SSDs"
+    assert by_tag["HDD-001"]["category_slug"] == "storage_devices"
+    assert by_tag["HDD-001"]["subcategory_name"] == "HDD"
+    assert by_tag["SSD-001"]["category_slug"] == "storage_devices"
+    assert by_tag["SSD-001"]["subcategory_name"] == "SSD"
     assert by_tag["NET-001"]["subcategory_name"] == "Other Networking Equipment"
     assert by_tag["PRJ-001"]["subcategory_name"] == "Miscellaneous Equipment"
     assert json.loads(by_tag["PRJ-001"]["specs_json"])["equipment_type"] == "Projectors"

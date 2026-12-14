@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from typing import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable
 
 from app.database.connection import DatabaseManager
 from app.database.schema import SCHEMA_V1_SQL
@@ -16,6 +17,9 @@ from app.models.entities import (
     SUBCATEGORIES_BY_PARENT,
     V1_CATEGORIES,
 )
+
+if TYPE_CHECKING:
+    from app.core.paths import AppPaths
 
 
 def _header_fingerprint(headers: list[str]) -> str:
@@ -377,7 +381,9 @@ def _migration_v2(conn: sqlite3.Connection) -> None:
 
     # 2. Migrate External HDDs & External SSDs -> External HDDs / SSDs
     periph_pid = parent_ids["peripherals"]
-    hdd_ssd_sid = subcat_ids[("peripherals", "external_hdds_ssds")]
+    hdd_ssd_sid = subcat_ids.get(("peripherals", "external_hdds_ssds")) or _get_or_create_subcat(
+        conn, periph_pid, "external_hdds_ssds", "External HDDs / SSDs"
+    )
     for old_sub in ("external_hdds", "external_ssds"):
         row = conn.execute(
             "SELECT id FROM asset_subcategories WHERE category_id = ? AND slug = ?",
@@ -517,16 +523,374 @@ def _migration_v4(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_unmatched_tag ON unmatched_assignments(asset_tag_ref COLLATE NOCASE)")
 
 
+def _migration_v5(conn: sqlite3.Connection) -> None:
+    """Add Monthly Update/Full Import batch columns, Storage Devices (HDD/SSD), and backup retention setting."""
+    bcols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(import_batches)").fetchall()}
+    for col, ddl in [
+        ("import_mode", "TEXT NOT NULL DEFAULT 'Full Import'"),
+        ("new_assets_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("updated_assets_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("assignments_changed_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("incomplete_count", "INTEGER NOT NULL DEFAULT 0"),
+    ]:
+        if col not in bcols:
+            conn.execute(f"ALTER TABLE import_batches ADD COLUMN {col} {ddl}")
+
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO asset_categories (slug, name, has_subcategories, sort_order, active)
+        VALUES ('storage_devices', 'Storage Devices', 1, 4, 1)
+        """
+    )
+    stor_id = int(conn.execute("SELECT id FROM asset_categories WHERE slug = 'storage_devices'").fetchone()["id"])
+    conn.execute(
+        "INSERT OR IGNORE INTO asset_subcategories (category_id, slug, name, active) VALUES (?, 'hdd', 'HDD', 1)",
+        (stor_id,),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO asset_subcategories (category_id, slug, name, active) VALUES (?, 'ssd', 'SSD', 1)",
+        (stor_id,),
+    )
+    hdd_id = int(conn.execute("SELECT id FROM asset_subcategories WHERE category_id = ? AND slug = 'hdd'", (stor_id,)).fetchone()["id"])
+    ssd_id = int(conn.execute("SELECT id FROM asset_subcategories WHERE category_id = ? AND slug = 'ssd'", (stor_id,)).fetchone()["id"])
+
+    # Migrate existing external_hdds_ssds assets cleanly into Storage Devices -> HDD / SSD
+    old_sub = conn.execute(
+        "SELECT id FROM asset_subcategories WHERE slug = 'external_hdds_ssds'"
+    ).fetchone()
+    if old_sub:
+        old_sub_id = int(old_sub["id"])
+        rows = conn.execute(
+            "SELECT id, asset_tag, model, remarks, specs_json FROM assets WHERE subcategory_id = ?",
+            (old_sub_id,),
+        ).fetchall()
+        for r in rows:
+            blob = f"{r['asset_tag']} {r['model']} {r['remarks']} {r['specs_json']}".lower()
+            target_sub = ssd_id if "ssd" in blob else hdd_id
+            conn.execute(
+                "UPDATE assets SET category_id = ?, subcategory_id = ? WHERE id = ?",
+                (stor_id, target_sub, int(r["id"])),
+            )
+        conn.execute("DELETE FROM asset_subcategories WHERE id = ?", (old_sub_id,))
+
+    # Update sort orders & built-in HDD import profile
+    for slug, order in [("networking", 5), ("power_equipment", 6), ("other_equipment", 7), ("uncategorized", 8)]:
+        conn.execute("UPDATE asset_categories SET sort_order = ? WHERE slug = ?", (order, slug))
+    conn.execute(
+        "UPDATE import_profiles SET category_slug = 'storage_devices', subcategory_name = 'HDD' WHERE name = 'Org Master - HDD (External HDDs)'"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('backup_retention_count', '10')"
+    )
+
+
+def _migration_v6(conn: sqlite3.Connection) -> None:
+    """Deactivate Under Repair status in UI dropdowns (preserving records) and add remark color/source columns."""
+    acols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+    if "remark_color" not in acols:
+        conn.execute("ALTER TABLE assets ADD COLUMN remark_color TEXT NOT NULL DEFAULT ''")
+    if "remark_source" not in acols:
+        conn.execute("ALTER TABLE assets ADD COLUMN remark_source TEXT NOT NULL DEFAULT ''")
+
+    # Remove 'Under Repair' from active status dropdowns without deleting historical data
+    conn.execute("UPDATE asset_statuses SET active = 0 WHERE name = 'Under Repair'")
+
+    # Flag any existing 'Under Repair' assets for operator status decision without auto-converting them
+    conn.execute(
+        """
+        UPDATE assets
+        SET completeness_status = 'Needs Review'
+        WHERE status = 'Under Repair' AND is_deleted = 0
+        """
+    )
+
+
+def _migration_v7(conn: sqlite3.Connection) -> None:
+    """Add asset_remarks table for multi-note & Excel cell-comment storage with full traceability."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asset_remarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+            note_text TEXT NOT NULL,
+            note_color TEXT NOT NULL DEFAULT 'neutral',
+            note_type TEXT NOT NULL DEFAULT 'remark',
+            source_workbook TEXT NOT NULL DEFAULT '',
+            source_sheet TEXT NOT NULL DEFAULT '',
+            source_cell TEXT NOT NULL DEFAULT '',
+            source_row INTEGER,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(asset_id, note_text, source_sheet, source_cell)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_asset_remarks_asset ON asset_remarks(asset_id, id DESC)")
+
+    # Backfill existing non-empty asset remarks without losing anything
+    rows = conn.execute(
+        """
+        SELECT id, remarks, remark_color, remark_source, source_sheet, source_row
+        FROM assets
+        WHERE TRIM(remarks) != '' AND is_deleted = 0
+        """
+    ).fetchall()
+    for r in rows:
+        src = str(r["remark_source"] or "")
+        wb_name = src.split("|", 1)[0].strip() if "|" in src else ""
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO asset_remarks (
+                asset_id, note_text, note_color, note_type, source_workbook, source_sheet, source_cell, source_row
+            ) VALUES (?, ?, ?, 'remark', ?, ?, '', ?)
+            """,
+            (
+                int(r["id"]),
+                str(r["remarks"]).strip(),
+                str(r["remark_color"] or "neutral") or "neutral",
+                wb_name,
+                str(r["source_sheet"] or ""),
+                r["source_row"],
+            ),
+        )
+
+
+def _migration_v8(conn: sqlite3.Connection) -> None:
+    """Add note_author to asset_remarks so Excel Note and Threaded Comment authors are preserved."""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(asset_remarks)").fetchall()}
+    if "note_author" not in cols:
+        conn.execute("ALTER TABLE asset_remarks ADD COLUMN note_author TEXT NOT NULL DEFAULT ''")
+
+
+def _migration_v9(conn: sqlite3.Connection) -> None:
+    """Add normalized content fingerprint, undo metadata on import_batches, and import_change_journal."""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(import_batches)").fetchall()}
+    if "content_fingerprint" not in cols:
+        conn.execute("ALTER TABLE import_batches ADD COLUMN content_fingerprint TEXT NOT NULL DEFAULT ''")
+    if "undone_at" not in cols:
+        conn.execute("ALTER TABLE import_batches ADD COLUMN undone_at TEXT NOT NULL DEFAULT ''")
+    if "undo_report_json" not in cols:
+        conn.execute("ALTER TABLE import_batches ADD COLUMN undo_report_json TEXT NOT NULL DEFAULT '{}'")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS import_change_journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id INTEGER NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            action_type TEXT NOT NULL,
+            changed_fields_json TEXT NOT NULL DEFAULT '[]',
+            before_state_json TEXT NOT NULL DEFAULT '{}',
+            after_state_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_batch ON import_change_journal(batch_id, seq)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_entity ON import_change_journal(entity_type, entity_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batches_sha ON import_batches(file_sha256)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batches_content_fp ON import_batches(content_fingerprint)")
+
+
+def _migration_v10(conn: sqlite3.Connection) -> None:
+    cat_cols = {row[1] for row in conn.execute("PRAGMA table_info(asset_categories)").fetchall()}
+    if "description" not in cat_cols:
+        conn.execute("ALTER TABLE asset_categories ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+    if "icon_text" not in cat_cols:
+        conn.execute("ALTER TABLE asset_categories ADD COLUMN icon_text TEXT NOT NULL DEFAULT ''")
+
+    sub_cols = {row[1] for row in conn.execute("PRAGMA table_info(asset_subcategories)").fetchall()}
+    if "description" not in sub_cols:
+        conn.execute("ALTER TABLE asset_subcategories ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+
+
+def _note_fingerprint(note_text: str, note_author: str = "") -> str:
+    norm_text = " ".join((note_text or "").strip().split())
+    norm_author = (note_author or "").strip().lower()
+    return hashlib.sha256(f"{norm_text}|{norm_author}".encode("utf-8")).hexdigest()[:24]
+
+
+def _migration_v11(conn: sqlite3.Connection) -> None:
+    """Add Excel Note synchronisation metadata columns to asset_remarks safely."""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(asset_remarks)").fetchall()}
+    if "note_fingerprint" not in cols:
+        conn.execute("ALTER TABLE asset_remarks ADD COLUMN note_fingerprint TEXT NOT NULL DEFAULT ''")
+    if "source_identity" not in cols:
+        conn.execute("ALTER TABLE asset_remarks ADD COLUMN source_identity TEXT NOT NULL DEFAULT ''")
+    if "previous_note_text" not in cols:
+        conn.execute("ALTER TABLE asset_remarks ADD COLUMN previous_note_text TEXT NOT NULL DEFAULT ''")
+    if "synced_at" not in cols:
+        conn.execute("ALTER TABLE asset_remarks ADD COLUMN synced_at TEXT NOT NULL DEFAULT ''")
+
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_asset_remarks_source
+        ON asset_remarks(asset_id, source_identity, note_type)
+        """
+    )
+
+    existing = conn.execute(
+        """
+        SELECT id, note_text, note_author, source_sheet, source_cell, note_type,
+               note_fingerprint, source_identity
+        FROM asset_remarks
+        """
+    ).fetchall()
+    for row in existing:
+        fp = str(row["note_fingerprint"] or "").strip() or _note_fingerprint(
+            str(row["note_text"] or ""), str(row["note_author"] or "")
+        )
+        sheet = str(row["source_sheet"] or "").strip()
+        cell = str(row["source_cell"] or "").strip().upper()
+        ntype = str(row["note_type"] or "remark").strip()
+        src_id = str(row["source_identity"] or "").strip() or f"{sheet}|{cell}|{ntype}"
+        conn.execute(
+            """
+            UPDATE asset_remarks
+            SET note_fingerprint = ?, source_identity = ?
+            WHERE id = ?
+            """,
+            (fp, src_id, int(row["id"])),
+        )
+
+
+def _migration_v12(conn: sqlite3.Connection) -> None:
+    """Add dedicated recovery_history table separate from ordinary import_batches."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS recovery_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recovery_at TEXT NOT NULL DEFAULT (datetime('now')),
+            recovery_type TEXT NOT NULL,
+            source_summary TEXT NOT NULL DEFAULT '',
+            source_batch_ids_json TEXT NOT NULL DEFAULT '[]',
+            source_backup_file TEXT NOT NULL DEFAULT '',
+            safety_backup_path TEXT NOT NULL DEFAULT '',
+            records_affected INTEGER NOT NULL DEFAULT 0,
+            outcome TEXT NOT NULL DEFAULT '',
+            conflicts_count INTEGER NOT NULL DEFAULT 0,
+            details_json TEXT NOT NULL DEFAULT '{}',
+            actor TEXT NOT NULL DEFAULT 'Local Operator'
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_recovery_history_at
+        ON recovery_history(id DESC, recovery_at DESC)
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "Initial relational schema, categories, subcategories, statuses, and built-in import profiles", _migration_v1),
     (2, "Hierarchical 6-parent / 25-child category architecture with non-destructive asset migration", _migration_v2),
     (3, "Uncategorized category, pending asset tags, and data completeness tracking", _migration_v3),
     (4, "Unmatched assignment references table for USER DETAIL review without false hardware", _migration_v4),
+    (5, "Monthly Update/Full Import history columns, Storage Devices (HDD/SSD), and backup retention", _migration_v5),
+    (6, "Deactivate Under Repair UI status safely and add remark_color/remark_source traceability", _migration_v6),
+    (7, "Add asset_remarks table for multi-note & Excel cell-comment traceability", _migration_v7),
+    (8, "Add note_author column to asset_remarks for Excel Note & Threaded Comment author attribution", _migration_v8),
+    (9, "Add import_change_journal, duplicate content fingerprints, and Undo metadata on import_batches", _migration_v9),
+    (10, "Add optional description and icon_text metadata columns to categories and subcategories", _migration_v10),
+    (11, "Add Excel Note synchronisation fingerprints, source identity, and update history on asset_remarks", _migration_v11),
+    (12, "Add dedicated recovery_history table for Database Recovery Center auditability", _migration_v12),
 ]
 
+CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1][0]
 
-def run_migrations(db: DatabaseManager) -> int:
-    """Apply all pending versioned migrations inside transactions; return final schema version."""
+
+def _infer_backup_paths(db_path: Path) -> "AppPaths":
+    """Resolve safe local AppPaths matching the target database directory."""
+    from app.core.paths import AppPaths
+
+    data_dir = db_path.parent
+    is_lower_data = data_dir.name.lower() == "data"
+    root = data_dir.parent if is_lower_data else data_dir
+    if data_dir.name == "Data":
+        return AppPaths(
+            root=root,
+            data_dir=data_dir,
+            db_path=db_path,
+            documents_dir=data_dir / "attachments",
+            import_copies_dir=data_dir / "import_history" / "copies",
+            backups_dir=root / "Backups",
+            reports_dir=root / "reports",
+            exports_dir=root / "exports",
+            logs_dir=root / "logs",
+            config_dir=data_dir / "configuration",
+            is_portable=True,
+        )
+    return AppPaths(
+        root=root,
+        data_dir=data_dir,
+        db_path=db_path,
+        documents_dir=root / "documents",
+        import_copies_dir=root / "import_copies",
+        backups_dir=root / "backups",
+        reports_dir=root / "reports",
+        exports_dir=root / "exports",
+        logs_dir=root / "logs",
+    )
+
+
+def _inspect_pending_migrations(db: DatabaseManager) -> tuple[bool, int, list[int]]:
+    """Return (has_existing_tables, current_version, pending_versions) without altering schema."""
+    if not db.db_path.exists() or db.db_path.stat().st_size == 0:
+        return False, 0, [ver for ver, _, _ in MIGRATIONS]
+    with db.read_conn() as conn:
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        if not tables:
+            return False, 0, [ver for ver, _, _ in MIGRATIONS]
+        applied: set[int] = set()
+        if "schema_migrations" in tables:
+            applied = {
+                int(r["version"])
+                for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+        cur_ver = max(applied) if applied else 0
+        pending = [ver for ver, _, _ in MIGRATIONS if ver not in applied]
+        return True, cur_ver, pending
+
+
+def run_migrations(
+    db: DatabaseManager,
+    *,
+    paths: "AppPaths | None" = None,
+    auto_backup: bool = True,
+) -> int:
+    """
+    Apply all pending versioned migrations inside transactions; return final schema version.
+
+    When upgrading an existing database with pending migrations and ``auto_backup=True``,
+    creates and verifies a SQLite-safe pre-migration backup first and aborts on backup failure.
+    """
+    has_existing, cur_ver, pending = _inspect_pending_migrations(db)
+    if has_existing and pending and auto_backup:
+        from app.services.backup_service import BackupError, BackupService
+
+        eff_paths = paths if paths is not None and paths.db_path == db.db_path else _infer_backup_paths(db.db_path)
+        target_ver = max(pending)
+        try:
+            BackupService(db, eff_paths).create_backup(
+                label=f"pre_migration_v{cur_ver}_to_v{target_ver}",
+                apply_retention=False,
+                reason=f"Automatic pre-migration backup (v{cur_ver} -> v{target_ver})",
+            )
+        except Exception as exc:
+            if isinstance(exc, BackupError):
+                raise
+            raise BackupError(
+                f"Schema migration v{cur_ver} -> v{target_ver} was cancelled because "
+                f"its safety backup could not be created/verified: {exc}"
+            ) from exc
+
     with db.transaction() as conn:
         conn.execute(
             """

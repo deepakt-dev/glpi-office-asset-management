@@ -221,7 +221,11 @@ def test_real_org_workbook_end_to_end_pipeline_and_cpu651_consistency(app_env):
         return
 
     svc = app_env["service"]
-    analysis = analyse_file(real_wb)
+    try:
+        analysis = analyse_file(real_wb)
+    except PermissionError:
+        import pytest
+        pytest.skip("Desktop workbook is currently locked by another application (e.g. Excel)")
 
     # 1. Verify CPU-651 consistency in Preview, Validation, and Error Report on USER DETAIL
     ud_sheet = next(s for s in analysis.sheets if s.name == "USER DETAIL")

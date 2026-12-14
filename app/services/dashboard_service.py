@@ -79,6 +79,27 @@ class DashboardService:
             )
             unassigned_emp_cnt = max(0, total_assets - assigned_emp_cnt)
 
+            total_employees = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM employees WHERE COALESCE(employment_status, 'Active') != 'Inactive'"
+                ).fetchone()["c"]
+            )
+            employees_with_assets = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT assigned_employee_id) AS c FROM assets WHERE is_deleted = 0 AND assigned_employee_id IS NOT NULL"
+                ).fetchone()["c"]
+            )
+            latest_import_row = conn.execute(
+                """
+                SELECT id, imported_at, original_filename, import_mode, imported_rows,
+                       new_assets_count, updated_assets_count, failed_rows, status
+                FROM import_batches
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            latest_import = dict(latest_import_row) if latest_import_row else None
+
             expiring_rows = conn.execute(
                 """
                 SELECT a.id, a.asset_tag, c.name AS category_name, a.manufacturer, a.model, a.warranty_expiry_date
@@ -107,6 +128,9 @@ class DashboardService:
 
             return {
                 "total_assets": total_assets,
+                "total_employees": total_employees,
+                "employees_with_assets": employees_with_assets,
+                "latest_import": latest_import,
                 "assigned_assets": status_counts.get("Assigned", 0),
                 "available_assets": status_counts.get("Available", 0),
                 "under_repair_assets": status_counts.get("Under Repair", 0),

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from openpyxl.utils import get_column_letter
+
 from app.exports.csv_exporter import export_to_csv
 from app.imports.categorizer import auto_categorize_asset
 from app.models.entities import compute_completeness_status
@@ -159,6 +161,8 @@ class ValidatedImportRow:
     import_status: str = "Ready to Import"
     duplicate_action: str = "IMPORT"  # IMPORT | SKIP | UPDATE_MISSING
     category_reason: str = ""
+    remark_color: str = ""
+    cell_notes: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -175,8 +179,11 @@ def validate_mapped_rows(
     default_category_slug: str,
     default_subcategory_name: str = "",
     known_categories: dict[str, str],  # slug_or_lower_name -> slug
+    known_subcategories: dict[str, list[tuple[str, str]]] | None = None,
     date_rule: str = "AUTO",
     sheet_name: str = "",
+    cell_styles: dict[tuple[int, int], tuple[str, str]] | None = None,
+    cell_notes_map: dict[tuple[int, int], list[dict[str, str]]] | None = None,
 ) -> list[ValidatedImportRow]:
     """Validate mapped spreadsheet rows permissively: preserve incomplete valid assets instead of dropping them."""
     results: list[ValidatedImportRow] = []
@@ -240,8 +247,14 @@ def validate_mapped_rows(
             default_category_slug=default_category_slug,
             default_subcategory_name=default_subcategory_name,
             known_categories=known_categories,
+            known_subcategories=known_subcategories,
         )
-        if cat_input and cat_input.lower() not in known_categories and cat_slug == "uncategorized":
+        if (
+            cat_input
+            and cat_input.lower() not in known_categories
+            and not (known_subcategories and cat_input.lower() in known_subcategories)
+            and cat_slug == "uncategorized"
+        ):
             warnings.append(f"Unknown category '{cat_input}' — assigned to Uncategorized for review")
         elif cat_slug == "uncategorized":
             warnings.append("Category uncertain — assigned to Uncategorized for review")
@@ -307,6 +320,89 @@ def validate_mapped_rows(
             import_status = "Ready to Import"
             dup_action = "IMPORT"
 
+        remarks_text = mapped_vals.get("remarks", "").strip()
+        remark_color = ""
+        cell_notes: list[dict[str, Any]] = []
+        styles_map = cell_styles or {}
+        notes_map = cell_notes_map or {}
+        rem_col_indices = [idx for idx, tgt in mapping.items() if tgt == "remarks"]
+        tag_col_indices = [idx for idx, tgt in mapping.items() if tgt == "asset_tag"]
+
+        for c_idx in rem_col_indices:
+            col_color, _ = styles_map.get((row_num, c_idx), ("", ""))
+            if remarks_text:
+                cell_notes.append({
+                    "note_text": remarks_text,
+                    "note_color": col_color or "neutral",
+                    "note_type": "remark",
+                    "note_author": "",
+                    "source_cell": f"{get_column_letter(c_idx + 1)}{row_num}",
+                    "source_row": row_num,
+                })
+            if col_color and not remark_color:
+                remark_color = col_color
+        if remarks_text and not rem_col_indices:
+            cell_notes.append({
+                "note_text": remarks_text,
+                "note_color": "neutral",
+                "note_type": "remark",
+                "note_author": "",
+                "source_cell": f"Row {row_num}",
+                "source_row": row_num,
+            })
+
+        # Extract Excel cell Notes & Threaded Comments from ALL cells on this row
+        note_cols = sorted(
+            {c for r, c in styles_map if r == row_num}
+            | {c for r, c in notes_map if r == row_num}
+        )
+        for c_idx in note_cols:
+            col_color, col_cmt = styles_map.get((row_num, c_idx), ("", ""))
+            rich_notes = notes_map.get((row_num, c_idx), [])
+            cell_ref = f"{get_column_letter(c_idx + 1)}{row_num}"
+            if rich_notes:
+                for rn in rich_notes:
+                    ntext = (rn.get("note_text") or "").strip()
+                    if not ntext:
+                        continue
+                    ncolor = rn.get("note_color") or col_color or "neutral"
+                    cell_notes.append({
+                        "note_text": ntext,
+                        "note_color": ncolor,
+                        "note_type": rn.get("note_type") or "cell_comment",
+                        "note_author": (rn.get("note_author") or "").strip(),
+                        "source_cell": cell_ref,
+                        "source_row": row_num,
+                    })
+                    if not remarks_text:
+                        remarks_text = ntext
+                    if not remark_color and ncolor != "neutral":
+                        remark_color = ncolor
+            elif col_cmt:
+                cell_notes.append({
+                    "note_text": col_cmt,
+                    "note_color": col_color or "neutral",
+                    "note_type": "cell_comment",
+                    "note_author": "",
+                    "source_cell": cell_ref,
+                    "source_row": row_num,
+                })
+                if not remarks_text:
+                    remarks_text = col_cmt
+                if not remark_color and col_color and col_color != "neutral":
+                    remark_color = col_color
+
+        # Preserve Asset ID cell background colour (e.g. green LAP-208..LAP-210) without inventing note text
+        if not remark_color:
+            for tc_idx in tag_col_indices:
+                t_color, _ = styles_map.get((row_num, tc_idx), ("", ""))
+                if t_color and t_color != "neutral":
+                    remark_color = t_color
+                    break
+
+        if remarks_text and not remark_color:
+            remark_color = "neutral"
+
         results.append(
             ValidatedImportRow(
                 source_row_number=row_num,
@@ -330,7 +426,7 @@ def validate_mapped_rows(
                 warranty_type=mapped_vals.get("warranty_type", "").strip(),
                 warranty_start_date=ws_date,
                 warranty_expiry_date=we_date,
-                remarks=mapped_vals.get("remarks", "").strip(),
+                remarks=remarks_text,
                 specs=specs,
                 raw_row=raw_dict,
                 is_tag_pending=is_tag_pending,
@@ -338,6 +434,8 @@ def validate_mapped_rows(
                 import_status=import_status,
                 duplicate_action=dup_action,
                 category_reason=cat_reason,
+                remark_color=remark_color,
+                cell_notes=cell_notes,
                 errors=errors,
                 warnings=warnings,
             )

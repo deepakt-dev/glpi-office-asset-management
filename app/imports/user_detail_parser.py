@@ -26,7 +26,7 @@ USER_DETAIL_DEVICE_COLUMNS: dict[str, tuple[str, str]] = {
     "lap mouse": ("peripherals", "Mouse"),
     "usb hub": ("peripherals", "Other Peripherals"),
     "web camera": ("peripherals", "Webcams"),
-    "hard disk": ("peripherals", "External HDDs / SSDs"),
+    "hard disk": ("storage_devices", "HDD"),
     "speakers": ("peripherals", "Speakers"),
     "headset": ("peripherals", "Headsets"),
     "finger print scanner": ("other_equipment", "Miscellaneous Equipment"),
@@ -53,7 +53,7 @@ def is_wide_allocation_sheet(sheet_name: str, headers: list[str]) -> bool:
 
 
 def _split_multi_tags(raw: str) -> list[str]:
-    parts = [p.strip() for p in re.split(r"[,;/]+", raw) if p and p.strip()]
+    parts = [p.strip() for p in re.split(r"[,;/|]+", raw) if p and p.strip()]
     out: list[str] = []
     for p in parts:
         pl = p.lower()

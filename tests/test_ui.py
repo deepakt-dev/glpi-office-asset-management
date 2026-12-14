@@ -22,9 +22,9 @@ def test_mainwindow_all_views_and_themes(tmp_path: Path, monkeypatch):
 
     win = MainWindow(paths=paths)
     try:
-        # Verify sidebar has 7 parent categories and 26 subcategories + main + 8 management items
-        assert len(win.sidebar._child_containers) == len(DEFAULT_CATEGORIES) == 7
-        assert sum(1 for k in win.sidebar._buttons if k.startswith("sub:")) == sum(len(v) for v in SUBCATEGORIES_BY_PARENT.values()) == 26
+        # Verify sidebar has 8 parent categories and 27 subcategories + main + 8 management items
+        assert len(win.sidebar._child_containers) == len(DEFAULT_CATEGORIES) == 8
+        assert sum(1 for k in win.sidebar._buttons if k.startswith("sub:")) == sum(len(v) for v in SUBCATEGORIES_BY_PARENT.values()) == 27
 
         # Add a synthetic asset via service and verify UI navigation & live count updates
         cat = win.asset_service.assets.get_category_by_slug("computers")

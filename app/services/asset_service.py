@@ -335,7 +335,7 @@ class AssetService:
         dest = asset_doc_dir / f"{uuid.uuid4().hex[:8]}_{clean_name}"
         shutil.copy2(source_file, dest)
         mime, _ = mimetypes.guess_type(clean_name)
-        rel_path = str(dest.relative_to(self.paths.root))
+        rel_path = dest.relative_to(self.paths.root).as_posix()
         return self.assets.add_attachment(
             asset_id=asset_id,
             original_filename=source_file.name,
