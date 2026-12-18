@@ -17,6 +17,7 @@ PERIPHERAL_SUBCATEGORIES = [
     ("pen_drives", "Pen Drives"),
     ("network_accessories", "Network Accessories"),
     ("cables", "Cables"),
+    ("tvs", "TVs"),
     ("other_peripherals", "Other Peripherals"),
 ]
 
@@ -195,6 +196,26 @@ CATEGORY_SPEC_FIELDS: dict[str, list[tuple[str, str]]] = {
         ("technology", "Technology / Interface"),
         ("capacity_or_size", "Size / Screen / Capacity"),
     ],
+    "tvs": [
+        ("technology", "Display Technology (LED / Smart TV / Signage)"),
+        ("capacity_or_size", "Screen Size (e.g. 43\", 55\", 65\")"),
+        ("connectivity", "Connectivity (HDMI / Wi-Fi / LAN)"),
+    ],
+    "storage_devices": [
+        ("device_type", "Device Type (External HDD / SSD)"),
+        ("capacity_or_size", "Storage Capacity (e.g. 500 GB, 1 TB, 2 TB)"),
+        ("connectivity", "Interface (USB 3.0 / USB-C)"),
+    ],
+    "hdd": [
+        ("device_type", "Device Type (External HDD / Portable Drive)"),
+        ("capacity_or_size", "Storage Capacity (e.g. 500 GB, 1 TB, 2 TB)"),
+        ("connectivity", "Interface (USB 3.0 / USB-C)"),
+    ],
+    "ssd": [
+        ("device_type", "Device Type (External SSD / Portable Drive)"),
+        ("capacity_or_size", "Storage Capacity (e.g. 500 GB, 1 TB, 2 TB)"),
+        ("connectivity", "Interface (USB 3.0 / USB-C)"),
+    ],
     "networking": [
         ("device_role", "Role (Switch / Access Point / Router)"),
         ("ip_address", "Management IP"),
@@ -254,21 +275,11 @@ def compute_completeness_status(
     unmatched: bool = False,
     duplicate_suspected: bool = False,
 ) -> str:
-    """Compute standardized data-completeness status without rejecting valid partial assets."""
+    """Compute actionable review status without penalizing optional blank fields."""
     if duplicate_suspected:
         return "Duplicate Suspected"
     if unmatched:
         return "Unmatched"
     if needs_review or category_slug == "uncategorized":
         return "Needs Review"
-    if (
-        is_tag_pending
-        or not asset_tag.strip()
-        or asset_tag.strip().upper().startswith("TMP-")
-        or not serial_number.strip()
-        or not manufacturer.strip()
-        or not model.strip()
-        or not department_present
-    ):
-        return "Incomplete"
     return "Complete"

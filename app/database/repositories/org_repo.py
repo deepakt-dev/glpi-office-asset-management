@@ -56,6 +56,24 @@ class OrgRepository:
             )
             return int(cur.lastrowid)
 
+    def delete_department(self, dept_id: int) -> None:
+        """Delete a department only when it has no employees, active assets, or assignment history."""
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT id, name FROM departments WHERE id = ?", (dept_id,)).fetchone()
+            if not row:
+                raise ValueError("Department not found.")
+            emp_cnt = int(conn.execute("SELECT COUNT(*) FROM employees WHERE department_id = ?", (dept_id,)).fetchone()[0])
+            asset_cnt = int(conn.execute("SELECT COUNT(*) FROM assets WHERE department_id = ? AND is_deleted = 0", (dept_id,)).fetchone()[0])
+            asg_cnt = int(conn.execute("SELECT COUNT(*) FROM assignments WHERE department_id = ?", (dept_id,)).fetchone()[0])
+            if emp_cnt > 0 or asset_cnt > 0 or asg_cnt > 0:
+                raise ValueError(
+                    f"Cannot delete '{row['name']}' because it is linked to {emp_cnt} employee(s), "
+                    f"{asset_cnt} active asset(s), and {asg_cnt} assignment record(s).\n\n"
+                    "Reassign those records first or use 'Toggle Active / Inactive' instead."
+                )
+            conn.execute("UPDATE assets SET department_id = NULL WHERE department_id = ? AND is_deleted = 1", (dept_id,))
+            conn.execute("DELETE FROM departments WHERE id = ?", (dept_id,))
+
     def get_or_create_department(self, conn: sqlite3.Connection, name: str) -> int | None:
         clean = (name or "").strip()
         if not clean:
@@ -374,8 +392,11 @@ class OrgRepository:
         sql = """
             SELECT a.*, c.name AS category_name, c.slug AS category_slug,
                    COALESCE(sc.name, '') AS subcategory_name,
+                   COALESCE(sc.slug, '') AS subcategory_slug,
                    COALESCE(d.name, '') AS department_name,
-                   COALESCE(l.name, '') AS location_name
+                   COALESCE(l.name, '') AS location_name,
+                   COALESCE(NULLIF(json_extract(a.specs_json, '$.capacity_or_size'), ''), NULLIF(json_extract(a.specs_json, '$.storage_size'), ''), NULLIF(json_extract(a.specs_json, '$.capacity_va'), ''), '') AS spec_capacity,
+                   COALESCE(json_extract(a.specs_json, '$.device_type'), '') AS spec_device_type
             FROM assets a
             JOIN asset_categories c ON c.id = a.category_id
             LEFT JOIN asset_subcategories sc ON sc.id = a.subcategory_id

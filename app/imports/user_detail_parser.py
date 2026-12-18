@@ -32,7 +32,8 @@ USER_DETAIL_DEVICE_COLUMNS: dict[str, tuple[str, str]] = {
     "finger print scanner": ("other_equipment", "Miscellaneous Equipment"),
     "tab": ("other_equipment", "Miscellaneous Equipment"),
     "projector": ("other_equipment", "Miscellaneous Equipment"),
-    "tv": ("other_equipment", "Miscellaneous Equipment"),
+    "tv": ("peripherals", "TVs"),
+    "tvs": ("peripherals", "TVs"),
 }
 
 IGNORED_CELL_VALUES = {
@@ -50,6 +51,90 @@ def is_wide_allocation_sheet(sheet_name: str, headers: list[str]) -> bool:
     return ("user detail" in sn and len(device_cols) >= 2) or (
         "with it" in sn and len(device_cols) >= 2
     ) or (has_user_col and len(device_cols) >= 4)
+
+
+_HDD_ALIAS_RE = re.compile(
+    r"^(?:AAI[-_ ]?SR[-_ ]?)?(?:IT[-_ ]?)?(?:EXTERNAL[-_ ]?)?HDD[-_ ]?(\d{2,4})$",
+    re.I,
+)
+_HDD_SERIAL_GROUP_RE = re.compile(r"^(.*?)\(\s*([A-Z0-9,\s/-]+)\s*\)\s*$", re.I)
+_HDD_BRAND_RE = re.compile(
+    r"\b(WESTERN\s+DIGITAL|SEAGATE|TOSHIBA|TRANSCEND|SANDISK|SAMSUNG|LENOVO|DELL|WD)\b",
+    re.I,
+)
+_HDD_CAP_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(TB|GB)\b", re.I)
+
+
+def normalize_hdd_alias_candidates(tag: str) -> list[str]:
+    """Return canonical HDD Asset ID candidates for shortened USER DETAIL tags like IT-HDD-001 or AAI-SR-IT-HDD-021."""
+    clean = (tag or "").strip()
+    if not clean:
+        return []
+    out: list[str] = [clean.upper()]
+    m = _HDD_ALIAS_RE.match(clean)
+    if m:
+        num = m.group(1)
+        nums = [num.zfill(3), num] if len(num) < 3 else [num]
+        for n in nums:
+            for fmt in (
+                f"AAI-SR-IT-EXTERNAL HDD-{n}",
+                f"AAI-SR-IT-HDD-{n}",
+                f"IT-HDD-{n}",
+                f"HDD-{n}",
+            ):
+                u = fmt.upper()
+                if u not in out:
+                    out.append(u)
+    return out
+
+
+def parse_hard_disk_cell(raw: str) -> list[dict[str, str]]:
+    """
+    Parse HARD DISK cells in USER DETAIL cleanly without breaking multi-serial descriptions:
+    - 'IT-HDD-011 , IT-HDD-006' -> 2 asset ID references
+    - \"SEAGATE 1TB - 5 No's(NAC5FX6E,NAC5Y2Z,...)\" -> 5 individual serial-identified HDD entries
+    """
+    raw_s = (raw or "").strip()
+    if not raw_s or raw_s.lower() in IGNORED_CELL_VALUES:
+        return []
+
+    m_group = _HDD_SERIAL_GROUP_RE.match(raw_s)
+    if m_group:
+        prefix = m_group.group(1).strip()
+        inner = m_group.group(2).strip()
+        serials = [
+            s.strip().upper()
+            for s in re.split(r"[,;/\s]+", inner)
+            if s and s.strip() and len(s.strip()) >= 5 and any(ch.isdigit() for ch in s) and any(ch.isalpha() for ch in s)
+        ]
+        if serials:
+            bm = _HDD_BRAND_RE.search(prefix)
+            mfr = re.sub(r"\s+", " ", bm.group(1).upper()) if bm else ""
+            if mfr == "WD":
+                mfr = "WESTERN DIGITAL"
+            cm = _HDD_CAP_RE.search(prefix)
+            cap = f"{cm.group(1)}{cm.group(2).upper()}" if cm else ""
+            return [
+                {
+                    "tag": "",
+                    "serial_number": sn,
+                    "manufacturer": mfr,
+                    "capacity": cap,
+                    "raw_source": raw_s,
+                }
+                for sn in serials
+            ]
+
+    return [
+        {
+            "tag": t,
+            "serial_number": "",
+            "manufacturer": "",
+            "capacity": "",
+            "raw_source": raw_s,
+        }
+        for t in _split_multi_tags(raw_s)
+    ]
 
 
 def _split_multi_tags(raw: str) -> list[str]:
@@ -109,6 +194,9 @@ def expand_user_detail_sheet(
         "Location",
         "IP Address",
         "Remarks",
+        "Serial Number",
+        "Manufacturer",
+        "Capacity",
     ]
     out_rows: list[tuple[int, list[str]]] = []
     stats = {"source_rows": len(rows), "rows_without_devices": 0, "expanded_devices": 0}
@@ -131,14 +219,34 @@ def expand_user_detail_sheet(
         row_device_count = 0
         for col_i, col_cat, col_sub in device_indices:
             raw_cell = _val(col_i)
-            tags = _split_multi_tags(raw_cell)
-            for tag in tags:
-                # Let auto_categorize_asset refine from tag prefix, falling back to column's device type
-                c_slug, s_name, _ = auto_categorize_asset(
-                    asset_tag=tag,
-                    default_category_slug=col_cat,
-                    default_subcategory_name=col_sub,
-                )
+            hdr_name = norm_h[col_i]
+            if hdr_name == "hard disk":
+                entries = parse_hard_disk_cell(raw_cell)
+            else:
+                entries = [
+                    {
+                        "tag": t,
+                        "serial_number": "",
+                        "manufacturer": "",
+                        "capacity": "",
+                        "raw_source": raw_cell,
+                    }
+                    for t in _split_multi_tags(raw_cell)
+                ]
+            for ent in entries:
+                tag = ent["tag"]
+                sn = ent["serial_number"]
+                mfr = ent["manufacturer"]
+                cap = ent["capacity"]
+                if tag:
+                    c_slug, s_name, _ = auto_categorize_asset(
+                        asset_tag=tag,
+                        manufacturer=mfr,
+                        default_category_slug=col_cat,
+                        default_subcategory_name=col_sub,
+                    )
+                else:
+                    c_slug, s_name = col_cat, col_sub
                 out_rows.append(
                     (
                         row_num,
@@ -152,7 +260,10 @@ def expand_user_detail_sheet(
                             dept,
                             loc,
                             ip,
-                            f"Allocated via USER DETAIL row {row_num} ({norm_h[col_i]})",
+                            f"Allocated via USER DETAIL row {row_num} ({hdr_name})",
+                            sn,
+                            mfr,
+                            cap,
                         ],
                     )
                 )

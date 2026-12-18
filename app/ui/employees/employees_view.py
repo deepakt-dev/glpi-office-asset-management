@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -24,6 +24,15 @@ from PySide6.QtWidgets import (
 )
 
 from app.database.repositories.org_repo import OrgRepository
+from app.ui.employees.employee_detail_dialog import EmployeeDetailsDialog, is_external_hdd_asset
+from app.ui.widgets.table_helpers import (
+    configure_asset_id_table,
+    install_asset_id_copy_menu,
+    resize_asset_id_columns,
+)
+
+if TYPE_CHECKING:
+    from app.services.asset_service import AssetService
 
 
 class _EmployeeDialog(QDialog):
@@ -86,10 +95,17 @@ class _EmployeeDialog(QDialog):
 class EmployeesView(QWidget):
     """Manage employees and inspect every asset assigned to a selected employee."""
 
-    def __init__(self, org: OrgRepository, on_changed: Callable[[], None] | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        org: OrgRepository,
+        on_changed: Callable[[], None] | None = None,
+        asset_service: AssetService | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.org = org
         self.on_changed = on_changed
+        self.asset_service = asset_service
         self._employees: list[dict] = []
         self._build_ui()
 
@@ -102,11 +118,14 @@ class EmployeesView(QWidget):
         t = QLabel("Employees")
         t.setProperty("class", "PageTitle")
         hdr.addWidget(t, 1)
+        view_btn = QPushButton("View Details")
+        view_btn.clicked.connect(self._view_emp_details)
         add_btn = QPushButton("+ Add Employee")
         add_btn.setProperty("primary", "true")
         add_btn.clicked.connect(self._add_emp)
         edit_btn = QPushButton("Edit Selected")
         edit_btn.clicked.connect(self._edit_emp)
+        hdr.addWidget(view_btn)
         hdr.addWidget(add_btn)
         hdr.addWidget(edit_btn)
         root.addLayout(hdr)
@@ -129,6 +148,7 @@ class EmployeesView(QWidget):
         self.tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tbl.itemSelectionChanged.connect(self._load_assigned_assets)
+        self.tbl.doubleClicked.connect(lambda _: self._view_emp_details())
         splitter.addWidget(self.tbl)
 
         bot = QWidget()
@@ -137,9 +157,12 @@ class EmployeesView(QWidget):
         self._assigned_lbl = QLabel("Assigned Assets for Selected Employee")
         self._assigned_lbl.setStyleSheet("font-weight: 700;")
         bl.addWidget(self._assigned_lbl)
-        self.assigned_tbl = QTableWidget(0, 6)
-        self.assigned_tbl.setHorizontalHeaderLabels(["Asset ID", "Category", "Manufacturer", "Model", "Serial Number", "Location"])
-        self.assigned_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.assigned_tbl = QTableWidget(0, 8)
+        self.assigned_tbl.setHorizontalHeaderLabels(
+            ["Asset ID", "Category", "Manufacturer", "Model", "Capacity", "Serial Number", "Location", "Status"]
+        )
+        configure_asset_id_table(self.assigned_tbl, id_columns=(0,), min_id_width=240, min_other_width=105)
+        install_asset_id_copy_menu(self.assigned_tbl, id_column=0)
         self.assigned_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         bl.addWidget(self.assigned_tbl)
         splitter.addWidget(bot)
@@ -176,12 +199,49 @@ class EmployeesView(QWidget):
             return
         emp = self._employees[row]
         assets = self.org.get_employee_assets(int(emp["id"]))
-        self._assigned_lbl.setText(f"Assigned Assets for {emp['full_name']} ({len(assets)})")
+        hdd_cnt = sum(1 for a in assets if is_external_hdd_asset(a))
+        self._assigned_lbl.setText(
+            f"Assigned Assets for {emp['full_name']} ({len(assets)})  •  External Hard Disks: {hdd_cnt}"
+        )
         self.assigned_tbl.setRowCount(len(assets))
         for r, a in enumerate(assets):
             cat = a["category_name"] + (f" / {a['subcategory_name']}" if a["subcategory_name"] else "")
-            for c, v in enumerate([a["asset_tag"], cat, a["manufacturer"], a["model"], a["serial_number"], a["location_name"]]):
-                self.assigned_tbl.setItem(r, c, QTableWidgetItem(str(v or "")))
+            vals = [
+                a["asset_tag"],
+                cat,
+                a["manufacturer"],
+                a["model"],
+                a.get("spec_capacity", ""),
+                a["serial_number"],
+                a["location_name"],
+                a.get("status", ""),
+            ]
+            for c, v in enumerate(vals):
+                item = QTableWidgetItem(str(v or ""))
+                if c == 0 and v:
+                    item.setToolTip(f"{v} (Right-click to copy)")
+                self.assigned_tbl.setItem(r, c, item)
+        resize_asset_id_columns(self.assigned_tbl, id_columns=(0,), min_id_width=240, min_other_width=105)
+
+    def _view_emp_details(self) -> None:
+        row = self.tbl.currentRow()
+        if row < 0 or row >= len(self._employees):
+            QMessageBox.information(self, "Select Employee", "Please select an employee first.")
+            return
+        emp = self._employees[row]
+        dlg = EmployeeDetailsDialog(
+            self.org,
+            emp,
+            asset_service=self.asset_service,
+            on_changed=self._on_employee_assets_changed,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_employee_assets_changed(self) -> None:
+        self.refresh()
+        if self.on_changed:
+            self.on_changed()
 
     def _add_emp(self) -> None:
         dlg = _EmployeeDialog(self.org, parent=self)

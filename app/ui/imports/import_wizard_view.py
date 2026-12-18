@@ -213,6 +213,8 @@ class ImportWizardView(QWidget):
         tab_prev = QWidget()
         pl = QVBoxLayout(tab_prev)
         self._prev_tbl = QTableWidget(0, 0)
+        from app.ui.widgets.table_helpers import configure_asset_id_table, install_asset_id_copy_menu
+        configure_asset_id_table(self._prev_tbl, id_columns=(0,), min_id_width=235, min_other_width=115)
         self._prev_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         pl.addWidget(self._prev_tbl)
 
@@ -229,14 +231,13 @@ class ImportWizardView(QWidget):
         tab_val = QWidget()
         vl = QVBoxLayout(tab_val)
         v_top = QHBoxLayout()
-        self._summary_lbl = QLabel("Run 'Validate & Detect Duplicates' to review ready, incomplete, and flagged rows before importing.")
+        self._summary_lbl = QLabel("Run 'Validate & Detect Duplicates' to review ready and flagged rows before importing.")
         self._summary_lbl.setStyleSheet("font-weight: 700;")
         v_top.addWidget(self._summary_lbl, 1)
         self._val_filter_combo = QComboBox()
         for f_lbl in [
             "All Rows",
             "Ready to Import",
-            "Incomplete — Can Import",
             "Needs Review",
             "Duplicate Suspected",
             "Already Exists",
@@ -251,11 +252,12 @@ class ImportWizardView(QWidget):
         self._val_tbl = QTableWidget(0, 14)
         self._val_tbl.setHorizontalHeaderLabels([
             "Row", "Asset ID", "Device Category", "Manufacturer", "Model", "Serial Number",
-            "Employee", "Department", "Location", "Completeness", "Import Status",
+            "Employee", "Department", "Location", "Review Status", "Import Status",
             "Conflict Action", "Remarks", "Warnings / Errors",
         ])
-        self._val_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self._val_tbl.horizontalHeader().setStretchLastSection(True)
+        from app.ui.widgets.table_helpers import configure_asset_id_table, install_asset_id_copy_menu
+        configure_asset_id_table(self._val_tbl, id_columns=(1,), min_id_width=235, min_other_width=110, stretch_last=True)
+        install_asset_id_copy_menu(self._val_tbl, id_column=1)
         self._val_tbl.setEditTriggers(QTableWidget.EditTrigger.DoubleClicked | QTableWidget.EditTrigger.EditKeyPressed)
         self._val_tbl.itemChanged.connect(self._on_val_item_changed)
         vl.addWidget(self._val_tbl, 1)
@@ -518,7 +520,7 @@ class ImportWizardView(QWidget):
             f"[{mode}] Auto-Analysed {len(self._analysis.sheets)} sheet(s): "
             f"New: {plan.total_new_assets} • Updated: {plan.total_updated_assets} • "
             f"Notes/Comments: {plan.total_notes_to_sync} • "
-            f"Incomplete: {plan.total_incomplete} • Uncategorized: {plan.total_uncategorized} • "
+            f"Uncategorized: {plan.total_uncategorized} • "
             f"Employees: {plan.unique_employees} • Matched Assign: {plan.total_assignments_matched} • "
             f"Unmatched Refs: {plan.total_assignments_unmatched} • Dups Skipped: {plan.total_duplicates_skipped} • "
             f"Rejected: {plan.total_rejected_rows}{snap_msg}"
@@ -599,6 +601,9 @@ class ImportWizardView(QWidget):
         for r, (_, cells) in enumerate(preview_rows):
             for c, val in enumerate(cells):
                 self._prev_tbl.setItem(r, c, QTableWidgetItem(val))
+        from app.ui.widgets.table_helpers import resize_asset_id_columns
+        id_prev_cols = tuple(i for i, h in enumerate(headers) if "id" in (h or "").lower() or "asset" in (h or "").lower())
+        resize_asset_id_columns(self._prev_tbl, id_columns=id_prev_cols or (0,), min_id_width=235, min_other_width=110)
 
     def _current_mapping(self) -> dict[int, str]:
         return {i: (cb.currentData() or "") for i, cb in enumerate(self._mapping_combos)}
@@ -700,12 +705,11 @@ class ImportWizardView(QWidget):
     def _update_validation_summary(self) -> None:
         total = len(self._validated_rows)
         importable = sum(1 for r in self._validated_rows if r.is_valid and r.duplicate_action != "SKIP")
-        inc_cnt = sum(1 for r in self._validated_rows if r.import_status == "Incomplete — Can Import")
         rev_cnt = sum(1 for r in self._validated_rows if r.import_status == "Needs Review")
         dup_cnt = sum(1 for r in self._validated_rows if r.import_status in ("Duplicate Suspected", "Already Exists"))
         rej_cnt = sum(1 for r in self._validated_rows if not r.is_valid)
         self._summary_lbl.setText(
-            f"Total: {total}  |  Will Import: {importable} (Incomplete: {inc_cnt}, Needs Review: {rev_cnt})  |  "
+            f"Total: {total}  |  Will Import: {importable} (Needs Review: {rev_cnt})  |  "
             f"Conflicts/Existing: {dup_cnt}  |  Rejected: {rej_cnt}"
         )
         self._confirm_btn.setEnabled(importable > 0)
@@ -730,7 +734,7 @@ class ImportWizardView(QWidget):
                 6: r.assigned_employee,
                 7: r.department,
                 8: r.location,
-                9: r.completeness_status,
+                9: "OK" if r.completeness_status == "Complete" else r.completeness_status,
                 10: r.import_status,
                 13: "; ".join(r.errors + r.warnings),
             }
@@ -788,6 +792,8 @@ class ImportWizardView(QWidget):
             self._val_tbl.setCellWidget(row_idx, 11, act_cb)
 
         self._val_tbl.blockSignals(False)
+        from app.ui.widgets.table_helpers import resize_asset_id_columns
+        resize_asset_id_columns(self._val_tbl, id_columns=(1,), min_id_width=235, min_other_width=105)
 
     def _find_validated_by_item_row(self, table_row: int) -> ValidatedImportRow | None:
         id_item = self._val_tbl.item(table_row, 0)
@@ -845,7 +851,7 @@ class ImportWizardView(QWidget):
                 category_slug=rec.category_slug,
                 department_present=bool(rec.department),
             )
-            rec.import_status = "Incomplete — Can Import" if rec.completeness_status == "Incomplete" else "Ready to Import"
+            rec.import_status = "Ready to Import"
         self._update_validation_summary()
 
     def _on_val_action_changed(self, rec: ValidatedImportRow, cb: QComboBox) -> None:
@@ -914,7 +920,7 @@ class ImportWizardView(QWidget):
             "Confirm Automatic Whole-Workbook Import",
             f"Import entire workbook '{plan.analysis.file_path.name}'?\n\n"
             f"• Physical Assets to Import: {plan.total_physical_importable} "
-            f"(Incomplete retained: {plan.total_incomplete}, Uncategorized: {plan.total_uncategorized})\n"
+            f"(Uncategorized: {plan.total_uncategorized})\n"
             f"• Employees Detected: {plan.unique_employees}\n"
             f"• USER DETAIL Assignments Matched: {plan.total_assignments_matched}\n"
             f"• Unmatched References Retained for Review: {plan.total_assignments_unmatched}\n"

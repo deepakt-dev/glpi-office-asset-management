@@ -198,7 +198,9 @@ class ImportHistoryView(QWidget):
 
         self.rows_tbl = QTableWidget(0, 6)
         self.rows_tbl.setHorizontalHeaderLabels(["Source Row", "Asset ID", "Serial", "Action", "Status", "Message"])
-        self.rows_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        from app.ui.widgets.table_helpers import configure_asset_id_table, install_asset_id_copy_menu
+        configure_asset_id_table(self.rows_tbl, id_columns=(1,), min_id_width=235, min_other_width=105)
+        install_asset_id_copy_menu(self.rows_tbl, id_column=1)
         self.rows_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         splitter.addWidget(self.rows_tbl)
         splitter.setSizes([280, 300])
@@ -336,6 +338,8 @@ class ImportHistoryView(QWidget):
         for ri, row in enumerate(rows):
             for c, v in enumerate([row["source_row_number"], row["asset_tag"], row["serial_number"], row["action_taken"], row["status"], row["message"]]):
                 self.rows_tbl.setItem(ri, c, QTableWidgetItem(str(v or "")))
+        from app.ui.widgets.table_helpers import resize_asset_id_columns
+        resize_asset_id_columns(self.rows_tbl, id_columns=(1,), min_id_width=235, min_other_width=95)
 
     def _view_details(self) -> None:
         b = self._current_batch()

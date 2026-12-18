@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -58,7 +58,13 @@ class AssetDetailDialog(QDialog):
         hdr = QHBoxLayout()
         self._title_lbl = QLabel("Asset Details")
         self._title_lbl.setProperty("class", "PageTitle")
+        self._title_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         hdr.addWidget(self._title_lbl, 1)
+
+        self._btn_copy_id = QPushButton("Copy Asset ID")
+        self._btn_copy_id.clicked.connect(self._copy_asset_id)
 
         self._btn_assign = QPushButton("Assign / Transfer")
         self._btn_assign.setProperty("primary", "true")
@@ -67,6 +73,7 @@ class AssetDetailDialog(QDialog):
         self._btn_return = QPushButton("Return")
         self._btn_return.clicked.connect(self._return_asset)
 
+        hdr.addWidget(self._btn_copy_id)
         hdr.addWidget(self._btn_assign)
         hdr.addWidget(self._btn_return)
         root.addLayout(hdr)
@@ -152,6 +159,13 @@ class AssetDetailDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         root.addWidget(close_btn)
 
+    def _copy_asset_id(self) -> None:
+        if not hasattr(self, "_asset") or not self._asset:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(str(self._asset.get("asset_tag") or ""))
+
     def _clear_form(self, form: QFormLayout) -> None:
         while form.rowCount():
             form.removeRow(0)
@@ -182,6 +196,9 @@ class AssetDetailDialog(QDialog):
         for k, v in left_items:
             lbl = QLabel(str(v))
             lbl.setWordWrap(True)
+            lbl.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            )
             self._left_form.addRow(f"<b>{k}</b>", lbl)
 
         # Short Overview Remarks preview (full collection lives in the dedicated Remarks tab)
@@ -225,12 +242,18 @@ class AssetDetailDialog(QDialog):
             ("Warranty Expiry:", asset["warranty_expiry_date"] or "-"),
         ]
         specs = json.loads(asset.get("specs_json") or "{}")
-        spec_labels = dict(CATEGORY_SPEC_FIELDS.get(asset["category_slug"], []))
+        spec_labels = dict(
+            CATEGORY_SPEC_FIELDS.get(asset.get("subcategory_slug", ""))
+            or CATEGORY_SPEC_FIELDS.get(asset["category_slug"], [])
+        )
         for sk, sv in specs.items():
             right_items.append((spec_labels.get(sk, sk) + ":", str(sv)))
         for k, v in right_items:
             lbl = QLabel(str(v))
             lbl.setWordWrap(True)
+            lbl.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            )
             self._right_form.addRow(f"<b>{k}</b>", lbl)
 
         # Documents

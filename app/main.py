@@ -140,8 +140,16 @@ class MainWindow(QMainWindow):
             on_data_changed=self._refresh_all_dependent_views,
         )
         self._pages["assets_browser"] = self.inventory_view
-        self._pages["employees"] = EmployeesView(self.org_repo, on_changed=self._refresh_all_dependent_views)
-        self._pages["departments"] = DepartmentsView(self.org_repo, on_changed=self._refresh_all_dependent_views)
+        self._pages["employees"] = EmployeesView(
+            self.org_repo,
+            on_changed=self._refresh_all_dependent_views,
+            asset_service=self.asset_service,
+        )
+        self._pages["departments"] = DepartmentsView(
+            self.org_repo,
+            on_changed=self._refresh_all_dependent_views,
+            asset_service=self.asset_service,
+        )
         self._pages["locations"] = LocationsView(self.org_repo, on_changed=self._refresh_all_dependent_views)
         self._pages["import_data"] = ImportWizardView(
             self.db,
@@ -212,9 +220,8 @@ class MainWindow(QMainWindow):
 
     def _navigate_to_completeness(self, completeness: str) -> None:
         self.navigate("all_assets")
-        idx = self.inventory_view.comp_combo.findData(completeness)
-        if idx >= 0:
-            self.inventory_view.comp_combo.setCurrentIndex(idx)
+        self.inventory_view._needs_review_only = (completeness == "Needs Review")
+        self.inventory_view.refresh()
 
     def _open_add_from_dashboard(self) -> None:
         self.navigate("all_assets")

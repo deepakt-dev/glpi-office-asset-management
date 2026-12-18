@@ -144,8 +144,8 @@ class NotesSyncDialog(QDialog):
         self._matched_tbl.setHorizontalHeaderLabels(
             ["Sync Status", "Asset ID", "Asset Details", "Type", "Author", "Source", "Note Text"]
         )
-        self._matched_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self._matched_tbl.horizontalHeader().setStretchLastSection(True)
+        from app.ui.widgets.table_helpers import configure_asset_id_table
+        configure_asset_id_table(self._matched_tbl, id_columns=(1,), min_id_width=235, min_other_width=110, stretch_last=True)
         self._matched_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         mlay.addWidget(self._matched_tbl)
         self._tabs.addTab(tab_matched, f"Matched Notes ({self.plan.matched_notes})")
@@ -228,6 +228,8 @@ class NotesSyncDialog(QDialog):
                 else:
                     cell_item.setToolTip(str(val))
                 self._matched_tbl.setItem(row_idx, col_idx, cell_item)
+        from app.ui.widgets.table_helpers import resize_asset_id_columns
+        resize_asset_id_columns(self._matched_tbl, id_columns=(1,), min_id_width=235, min_other_width=105)
 
     def _populate_unmatched_table(self) -> None:
         unmatched_items = [it for it in self.plan.items if it.sync_status == "UNMATCHED"]

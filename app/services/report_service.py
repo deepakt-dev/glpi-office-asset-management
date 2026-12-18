@@ -21,8 +21,10 @@ REPORT_TYPES: list[tuple[str, str]] = [
     ("desktop_cpu", "Desktop / CPU Inventory"),
     ("peripherals", "Peripheral Inventory"),
     ("peripheral_subcategories", "Peripheral Subcategories Summary"),
+    ("tvs", "TVs Inventory"),
     ("printers", "Printers Inventory"),
     ("scanners", "Scanners Inventory"),
+    ("external_hdd", "External Hard Disks (HDD) Inventory"),
     ("ups", "UPS Inventory"),
     ("department_wise", "Department-Wise Inventory"),
     ("employee_assignments", "Employee-Wise Assignments"),
@@ -63,8 +65,10 @@ class ReportService:
             "laptops",
             "desktop_cpu",
             "peripherals",
+            "tvs",
             "printers",
             "scanners",
+            "external_hdd",
             "ups",
             "available",
             "assigned",
@@ -74,11 +78,13 @@ class ReportService:
             sub_slug_map = {
                 "laptops": "laptops",
                 "desktop_cpu": "desktops_cpus",
+                "tvs": "tvs",
                 "printers": "printers",
                 "scanners": "scanners",
+                "external_hdd": "hdd",
                 "ups": "ups",
             }
-            cat_slug = category_slug or ("peripherals" if report_key == "peripherals" else "")
+            cat_slug = category_slug or ("peripherals" if report_key in ("peripherals", "tvs") else "")
             sub_slug = sub_slug_map.get(report_key, "")
             st_filter = status
             if report_key == "available":
@@ -98,15 +104,30 @@ class ReportService:
             if report_key == "retired_lost":
                 rows_raw = [r for r in rows_raw if r["status"] in ("Retired", "Lost")]
 
+            if report_key == "external_hdd":
+                headers = [
+                    "Asset ID", "Device Type", "Manufacturer", "Model", "Capacity",
+                    "Serial Number", "Status", "Department", "Location", "Assigned Employee", "Remarks",
+                ]
+                rows = [
+                    [
+                        r["asset_tag"], r.get("spec_device_type") or "External HDD", r["manufacturer"], r["model"],
+                        r.get("spec_capacity", ""), r["serial_number"], r["status"], r["department_name"],
+                        r["location_name"], r["employee_name"], r["remarks"],
+                    ]
+                    for r in rows_raw
+                ]
+                return {"title": title, "headers": headers, "rows": rows}
+
             headers = [
                 "Asset ID", "Category", "Subcategory", "Manufacturer", "Model",
-                "Serial Number", "Status", "Department", "Location", "Assigned Employee", "Warranty Expiry",
+                "Serial Number", "Status", "Department", "Location", "Assigned Employee", "Warranty Expiry", "Capacity",
             ]
             rows = [
                 [
                     r["asset_tag"], r["category_name"], r["subcategory_name"], r["manufacturer"], r["model"],
                     r["serial_number"], r["status"], r["department_name"], r["location_name"],
-                    r["employee_name"], r["warranty_expiry_date"],
+                    r["employee_name"], r["warranty_expiry_date"], r.get("spec_capacity", ""),
                 ]
                 for r in rows_raw
             ]

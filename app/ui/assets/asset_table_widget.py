@@ -24,13 +24,17 @@ from PySide6.QtWidgets import (
 )
 
 from app.exports.csv_exporter import export_to_csv
-from app.models.entities import COMPLETENESS_STATUSES
 from app.services.asset_service import AssetService
 from app.ui.assets.asset_detail_dialog import AssetDetailDialog
 from app.ui.assets.asset_form_dialog import AssetFormDialog
 from app.ui.assets.lifecycle_dialogs import AssignTransferDialog, BulkStatusDialog, ReturnAssetDialog
 from app.ui.widgets.remark_indicator import get_status_remark_indicator, make_status_remark_dot_icon
 from app.ui.widgets.searchable_combo import AssetSearchEdit
+from app.ui.widgets.table_helpers import (
+    configure_asset_id_table,
+    install_asset_id_copy_menu,
+    resize_asset_id_columns,
+)
 
 BASE_COLUMNS = [
     ("id", "DB ID", False),
@@ -39,9 +43,9 @@ BASE_COLUMNS = [
     ("subcategory_name", "Subcategory", True),
     ("manufacturer", "Manufacturer", True),
     ("model", "Model", True),
+    ("spec_capacity", "Capacity", False),
     ("serial_number", "Serial Number", True),
     ("status", "Status", True),
-    ("completeness_status", "Completeness", True),
     ("department_name", "Department", True),
     ("location_name", "Location", True),
     ("employee_name", "Assigned Employee", True),
@@ -122,12 +126,7 @@ class AssetTableView(QWidget):
         self.emp_combo.currentIndexChanged.connect(lambda _: self.refresh())
         fbar.addWidget(self.emp_combo)
 
-        self.comp_combo = QComboBox()
-        self.comp_combo.addItem("All Completeness", "")
-        for cs in COMPLETENESS_STATUSES:
-            self.comp_combo.addItem(cs, cs)
-        self.comp_combo.currentIndexChanged.connect(lambda _: self.refresh())
-        fbar.addWidget(self.comp_combo)
+        self._needs_review_only = False
 
         cols_btn = QPushButton("Columns")
         cols_btn.clicked.connect(self._show_column_menu)
@@ -170,10 +169,9 @@ class AssetTableView(QWidget):
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        header = self.table.horizontalHeader()
-        header.setSectionsMovable(True)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(True)
+        configure_asset_id_table(self.table, id_columns=(1,), min_id_width=240, min_other_width=120, stretch_last=False)
+        self.table.horizontalHeader().setSectionsMovable(True)
+        install_asset_id_copy_menu(self.table, id_column=1)
         self.table.doubleClicked.connect(lambda _: self._view_selected())
         root.addWidget(self.table, 1)
 
@@ -192,6 +190,7 @@ class AssetTableView(QWidget):
         self.category_slug = category_slug
         self.subcategory_id = subcategory_id
         self.subcategory_slug = subcategory_slug
+        self._needs_review_only = False
 
         if not category_slug:
             self._title_lbl.setText("All Assets")
@@ -216,8 +215,13 @@ class AssetTableView(QWidget):
                 vis = False
             if key == "subcategory_name" and self.subcategory_id is not None:
                 vis = False
+            if key == "spec_capacity":
+                vis = (
+                    self.category_slug in ("storage_devices", "power_equipment")
+                    or self.subcategory_slug in ("hdd", "ssd", "ups")
+                )
             self.table.setColumnHidden(idx, not vis)
-            self.table.setColumnWidth(idx, 130 if key != "asset_tag" else 120)
+            self.table.setColumnWidth(idx, 240 if key == "asset_tag" else 135)
 
     def _load_saved_layout(self) -> None:
         from app.database.repositories.settings_repo import SettingsRepository
@@ -226,15 +230,27 @@ class AssetTableView(QWidget):
         if not cfg:
             return
         hidden = set(cfg.get("hidden_columns", []))
+        visible_saved = set(cfg.get("visible_columns", []))
+        is_cap_ctx = (
+            self.category_slug in ("storage_devices", "power_equipment")
+            or self.subcategory_slug in ("hdd", "ssd", "ups")
+        )
         for idx, (key, _, _) in enumerate(BASE_COLUMNS):
-            if key in hidden:
+            if key == "asset_tag":
+                self.table.setColumnHidden(idx, False)
+            elif key == "spec_capacity" and is_cap_ctx:
+                self.table.setColumnHidden(idx, "spec_capacity" in hidden and "spec_capacity" not in visible_saved)
+            elif key in hidden:
                 self.table.setColumnHidden(idx, True)
-            elif "visible_columns" in cfg:
-                self.table.setColumnHidden(idx, key not in cfg["visible_columns"])
+            elif visible_saved:
+                self.table.setColumnHidden(idx, key not in visible_saved)
         widths = cfg.get("widths", {})
         for idx, (key, _, _) in enumerate(BASE_COLUMNS):
             if key in widths:
-                self.table.setColumnWidth(idx, int(widths[key]))
+                w = int(widths[key])
+                if key == "asset_tag":
+                    w = max(240, w)
+                self.table.setColumnWidth(idx, w)
 
     def _save_layout(self) -> None:
         from app.database.repositories.settings_repo import SettingsRepository
@@ -324,7 +340,7 @@ class AssetTableView(QWidget):
             status=self.status_combo.currentData() or "",
             department_id=self.dept_combo.currentData(),
             assigned_employee_id=self.emp_combo.currentData(),
-            completeness_status=self.comp_combo.currentData() or "",
+            completeness_status="Needs Review" if getattr(self, "_needs_review_only", False) else "",
             search=self.search_edit.text(),
         )
         self._rows = rows
@@ -355,10 +371,13 @@ class AssetTableView(QWidget):
                         item = QTableWidgetItem("")
                 else:
                     item = QTableWidgetItem(raw_val)
+                    if key == "asset_tag" and raw_val:
+                        item.setToolTip(f"{raw_val} (Right-click to copy)")
                 if key == "id":
                     item.setData(Qt.ItemDataRole.UserRole, int(row["id"]))
                 self.table.setItem(r_idx, c_idx, item)
         self.table.setSortingEnabled(True)
+        resize_asset_id_columns(self.table, id_columns=(1,), min_id_width=240, min_other_width=115, max_other_width=220)
 
     def _selected_asset_ids(self) -> list[int]:
         ids: list[int] = []

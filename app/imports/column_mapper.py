@@ -89,7 +89,12 @@ def guess_category_from_sheet(sheet_name: str) -> tuple[str, str]:
         return ("networking", "Access Points")
     if "router" in sn:
         return ("networking", "Routers")
-    if any(k in sn for k in ("projector", "bio", "podium", "camera", "tv")) or sn in ("tab", "sheet1"):
+    if sn in ("tv", "tvs", "tv list", "tv -list", "television", "televisions", "smart tv", "smart tvs"):
+        return ("peripherals", "TVs")
+    if sn in ("tv & server", "tv and server"):
+        # Mixed TV/Server register: let row-level Asset ID / description categorize TVs vs servers cleanly
+        return ("", "")
+    if any(k in sn for k in ("projector", "bio", "podium", "camera")) or sn in ("tab", "sheet1"):
         return ("other_equipment", "Miscellaneous Equipment")
     return ("", "")
 
@@ -193,8 +198,11 @@ def guess_column_mapping(headers: list[str], sheet_name: str = "") -> dict[int, 
                 target = "spec.technology"
             elif hl == "toner":
                 target = "spec.toner_model"
+            elif hl in ("storage capacity", "disk capacity"):
+                target = "spec.capacity_or_size"
             elif hl == "capacity":
-                target = "spec.capacity_va"
+                sn_l = sheet_name.strip().lower()
+                target = "spec.capacity_or_size" if sn_l in ("hdd", "ssd", "storage devices", "user detail") else "spec.capacity_va"
             elif hl in ("ip", "ip address", "ip number", "configuration"):
                 target = "spec.ip_address"
             elif hl == "host name":

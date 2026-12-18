@@ -501,20 +501,24 @@ class AssetRepository:
             where.append(
                 "(a.asset_tag LIKE ? OR a.manufacturer LIKE ? OR a.model LIKE ? OR a.serial_number LIKE ? "
                 "OR COALESCE(e.full_name,'') LIKE ? OR COALESCE(e.employee_code,'') LIKE ? "
-                "OR COALESCE(d.name,'') LIKE ? OR COALESCE(l.name,'') LIKE ? OR a.remarks LIKE ?)"
+                "OR COALESCE(d.name,'') LIKE ? OR COALESCE(l.name,'') LIKE ? OR a.remarks LIKE ? "
+                "OR COALESCE(a.specs_json,'') LIKE ?)"
             )
-            params.extend([q] * 9)
+            params.extend([q] * 10)
 
         limit_sql = f"LIMIT {int(limit)}" if limit else ""
         sql = f"""
             SELECT a.*,
                    c.slug AS category_slug, c.name AS category_name,
                    COALESCE(sc.name, '') AS subcategory_name,
+                   COALESCE(sc.slug, '') AS subcategory_slug,
                    COALESCE(d.name, '') AS department_name,
                    COALESCE(l.name, '') AS location_name,
                    COALESCE(e.full_name, '') AS employee_name,
                    COALESCE(e.employee_code, '') AS employee_code,
                    COALESCE(s.name, '') AS supplier_name,
+                   COALESCE(NULLIF(json_extract(a.specs_json, '$.capacity_or_size'), ''), NULLIF(json_extract(a.specs_json, '$.storage_size'), ''), NULLIF(json_extract(a.specs_json, '$.capacity_va'), ''), '') AS spec_capacity,
+                   COALESCE(json_extract(a.specs_json, '$.device_type'), '') AS spec_device_type,
                    (SELECT COUNT(*) FROM asset_remarks ar WHERE ar.asset_id = a.id) AS remark_note_count,
                    COALESCE((SELECT ar.note_text FROM asset_remarks ar WHERE ar.asset_id = a.id ORDER BY ar.id ASC LIMIT 1), '') AS first_remark_note
             FROM assets a
@@ -559,9 +563,9 @@ class AssetRepository:
         where.append(
             "(LOWER(a.asset_tag) LIKE ? OR LOWER(a.serial_number) LIKE ? OR LOWER(a.manufacturer) LIKE ? "
             "OR LOWER(a.model) LIKE ? OR LOWER(COALESCE(e.full_name,'')) LIKE ? OR LOWER(COALESCE(e.employee_code,'')) LIKE ? "
-            "OR LOWER(COALESCE(d.name,'')) LIKE ? OR LOWER(COALESCE(l.name,'')) LIKE ?)"
+            "OR LOWER(COALESCE(d.name,'')) LIKE ? OR LOWER(COALESCE(l.name,'')) LIKE ? OR LOWER(COALESCE(a.specs_json,'')) LIKE ?)"
         )
-        params.extend([like_any] * 8)
+        params.extend([like_any] * 9)
 
         where_sql = " AND ".join(where)
         cnt_sql = f"""
@@ -608,11 +612,14 @@ class AssetRepository:
             SELECT a.*,
                    c.slug AS category_slug, c.name AS category_name,
                    COALESCE(sc.name, '') AS subcategory_name,
+                   COALESCE(sc.slug, '') AS subcategory_slug,
                    COALESCE(d.name, '') AS department_name,
                    COALESCE(l.name, '') AS location_name,
                    COALESCE(e.full_name, '') AS employee_name,
                    COALESCE(e.employee_code, '') AS employee_code,
                    COALESCE(s.name, '') AS supplier_name,
+                   COALESCE(NULLIF(json_extract(a.specs_json, '$.capacity_or_size'), ''), NULLIF(json_extract(a.specs_json, '$.storage_size'), ''), NULLIF(json_extract(a.specs_json, '$.capacity_va'), ''), '') AS spec_capacity,
+                   COALESCE(json_extract(a.specs_json, '$.device_type'), '') AS spec_device_type,
                    (SELECT COUNT(*) FROM asset_remarks ar WHERE ar.asset_id = a.id) AS remark_note_count,
                    COALESCE((SELECT ar.note_text FROM asset_remarks ar WHERE ar.asset_id = a.id ORDER BY ar.id ASC LIMIT 1), '') AS first_remark_note
             FROM assets a

@@ -290,12 +290,8 @@ def validate_mapped_rows(
             errors.append(pv_err)
 
         dept = mapped_vals.get("department", "").strip()
-        if not dept:
-            warnings.append("Missing department")
         mfr = mapped_vals.get("manufacturer", "").strip()
         mdl = mapped_vals.get("model", "").strip()
-        if not serial_number:
-            warnings.append("Missing serial number")
 
         completeness = compute_completeness_status(
             is_tag_pending=is_tag_pending,
@@ -312,9 +308,6 @@ def validate_mapped_rows(
             dup_action = "SKIP"
         elif completeness == "Needs Review":
             import_status = "Needs Review"
-            dup_action = "IMPORT"
-        elif completeness == "Incomplete":
-            import_status = "Incomplete — Can Import"
             dup_action = "IMPORT"
         else:
             import_status = "Ready to Import"

@@ -55,19 +55,19 @@ def test_permissive_csv_import_incomplete_assets_and_auto_categorization(app_env
     )
     detect_duplicates(validated, set(), set())
 
-    # Verify auto-categorization & permissive statuses
+    # Verify auto-categorization & permissive statuses (optional missing fields are valid, NOT Incomplete)
     assert validated[0].is_valid and validated[0].category_slug == "computers" and validated[0].subcategory_name == "Laptops"
     assert validated[0].completeness_status == "Complete"
 
     assert validated[1].is_valid and validated[1].is_tag_pending is True and validated[1].asset_tag.startswith("TMP-")
     assert validated[1].category_slug == "printing_scanning" and validated[1].subcategory_name == "Printers"
-    assert validated[1].completeness_status == "Incomplete"
+    assert validated[1].completeness_status == "Complete"
 
     assert validated[2].is_valid and validated[2].category_slug == "computers" and validated[2].subcategory_name == "Desktops / CPUs"
-    assert validated[2].completeness_status == "Incomplete"
+    assert validated[2].completeness_status == "Complete"
 
     assert validated[3].is_valid and validated[3].category_slug == "printing_scanning" and validated[3].subcategory_name == "Scanners"
-    assert validated[3].completeness_status == "Incomplete"
+    assert validated[3].completeness_status == "Complete"
 
     assert validated[4].is_valid and validated[4].category_slug == "uncategorized"
     assert validated[4].completeness_status == "Needs Review"
@@ -104,7 +104,7 @@ def test_permissive_csv_import_incomplete_assets_and_auto_categorization(app_env
     # Dashboard counts match actual DB records
     dash = DashboardService(app_env["db"]).get_dashboard_data()
     assert dash["total_assets"] == 5
-    assert dash["incomplete_assets"] == 3
+    assert dash["incomplete_assets"] == 0
     assert dash["needs_review_assets"] == 1
 
 
@@ -128,7 +128,7 @@ def test_incomplete_asset_edit_assign_and_transfer_without_tag_or_serial(app_env
     assert created is not None
     assert created["asset_tag"].startswith("TMP-")
     assert created["is_tag_pending"] == 1
-    assert created["completeness_status"] == "Incomplete"
+    assert created["completeness_status"] == "Complete"
 
     # Assign to a new employee using internal IDs
     d_it = svc.org.upsert_department("IT", code="IT")
@@ -243,11 +243,13 @@ def test_real_org_workbook_end_to_end_pipeline_and_cpu651_consistency(app_env):
     )
     cpu651_rows = [r for r in ud_val if r.asset_tag == "CPU-651"]
     assert len(cpu651_rows) == 1
+    assert cpu651_rows[0].is_valid and not cpu651_rows[0].errors and not cpu651_rows[0].warnings
     err_csv = app_env["tmp"] / "ud_err_check.csv"
     export_validation_errors(err_csv, "USER DETAIL", ud_val)
     with err_csv.open("r", encoding="utf-8-sig") as f:
         err_rows = list(csv.reader(f))
-    assert any(len(r) >= 3 and r[2] == "CPU-651" for r in err_rows)
+    # CPU-651 has valid ID & category and missing optional serial must NOT trigger false errors/warnings
+    assert not any(len(r) >= 3 and r[2] == "CPU-651" for r in err_rows)
 
     # 2. Run full automatic whole-workbook pipeline
     plan = analyse_workbook_pipeline(

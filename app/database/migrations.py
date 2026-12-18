@@ -912,5 +912,18 @@ def run_migrations(
                     "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
                     (ver, desc),
                 )
+        # Ensure built-in Peripherals -> TVs subcategory exists cleanly without altering existing asset rows
+        periph_row = conn.execute("SELECT id FROM asset_categories WHERE slug = 'peripherals'").fetchone()
+        if periph_row:
+            pid = int(periph_row["id"])
+            existing_tv = conn.execute(
+                "SELECT id FROM asset_subcategories WHERE category_id = ? AND (slug = 'tvs' OR LOWER(name) IN ('tvs', 'tv'))",
+                (pid,),
+            ).fetchone()
+            if not existing_tv:
+                conn.execute(
+                    "INSERT OR IGNORE INTO asset_subcategories (category_id, slug, name, active) VALUES (?, 'tvs', 'TVs', 1)",
+                    (pid,),
+                )
         row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
         return int(row["v"] or 0)

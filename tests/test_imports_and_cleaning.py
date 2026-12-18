@@ -83,11 +83,11 @@ def test_workbook_analysis_mapping_and_validation(app_env):
     assert not validated[2].is_valid
     assert any("Duplicate Asset ID" in e for e in validated[2].errors)
 
-    # Row 5: missing Asset ID gets temporary pending ID and is retained as Incomplete!
+    # Row 5: missing Asset ID gets temporary pending ID and saves without Incomplete penalty!
     assert validated[3].is_valid
     assert validated[3].is_tag_pending is True
     assert validated[3].asset_tag.startswith("TMP-")
-    assert validated[3].completeness_status == "Incomplete"
+    assert validated[3].completeness_status == "Complete"
 
 
 def test_cleaning_engine_and_gpt_sanitiser(app_env):

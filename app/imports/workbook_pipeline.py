@@ -18,7 +18,11 @@ from app.database.repositories.org_repo import OrgRepository
 from app.imports.column_mapper import guess_category_from_sheet, guess_column_mapping
 from app.imports.duplicate_detector import detect_duplicates
 from app.imports.journal import ImportJournalRecorder
-from app.imports.user_detail_parser import expand_user_detail_sheet, is_wide_allocation_sheet
+from app.imports.user_detail_parser import (
+    expand_user_detail_sheet,
+    is_wide_allocation_sheet,
+    normalize_hdd_alias_candidates,
+)
 from app.imports.validator import ValidatedImportRow, validate_mapped_rows
 from app.imports.workbook_analyser import SheetMetadata, WorkbookAnalysis, extract_sheet_table
 from app.models.entities import AssetRecord
@@ -255,9 +259,19 @@ def analyse_workbook_pipeline(
             dept = cells[6].strip()
             loc = cells[7].strip()
             ip = cells[8].strip()
+            serial_no = cells[10].strip() if len(cells) > 10 else ""
+            mfr = cells[11].strip() if len(cells) > 11 else ""
+            cap = cells[12].strip() if len(cells) > 12 else ""
             if emp_name:
                 seen_employees.add(emp_code.lower() if emp_code else emp_name.lower())
-            matched = tag.upper() in batch_tags
+            candidates = normalize_hdd_alias_candidates(tag) if tag else []
+            matched = any(c in batch_tags for c in candidates) or (bool(serial_no) and serial_no.upper() in batch_serials)
+            create_serial_hdd = bool(serial_no and not tag and c_slug == "storage_devices" and not matched)
+            if create_serial_hdd:
+                batch_serials.add(serial_no.upper())
+                plan.total_physical_importable += 1
+                plan.total_new_assets += 1
+                matched = True
             if role == "EMPLOYEE_ASSIGNMENTS":
                 if matched:
                     plan.total_assignments_matched += 1
@@ -275,6 +289,10 @@ def analyse_workbook_pipeline(
                     "department": dept,
                     "location": loc,
                     "ip_address": ip,
+                    "serial_number": serial_no,
+                    "manufacturer": mfr,
+                    "capacity": cap,
+                    "create_serial_hdd": create_serial_hdd,
                     "matched": matched,
                 }
             )
@@ -660,12 +678,62 @@ def execute_workbook_pipeline(
                 loc_id = journal.tracked_get_or_create_location(conn, org_repo, ref["location"])
                 emp_id = _get_or_create_emp(ref["employee_name"], ref["employee_code"], dept_id, ref["designation"])
 
-                arow = conn.execute(
-                    "SELECT id, assigned_employee_id, department_id, location_id, specs_json FROM assets WHERE asset_tag = ? COLLATE NOCASE AND is_deleted = 0",
-                    (ref["asset_tag"],),
-                ).fetchone()
+                arow = None
+                for cand in normalize_hdd_alias_candidates(ref["asset_tag"]):
+                    arow = conn.execute(
+                        "SELECT id, assigned_employee_id, department_id, location_id, specs_json FROM assets WHERE asset_tag = ? COLLATE NOCASE AND is_deleted = 0",
+                        (cand,),
+                    ).fetchone()
+                    if arow is not None:
+                        break
+                if arow is None and ref.get("serial_number"):
+                    arow = conn.execute(
+                        "SELECT id, assigned_employee_id, department_id, location_id, specs_json FROM assets WHERE LOWER(serial_number) = LOWER(?) AND is_deleted = 0",
+                        (ref["serial_number"],),
+                    ).fetchone()
 
-                if arow is not None:
+                if arow is None and ref.get("serial_number") and ref.get("category_slug") == "storage_devices":
+                    # Serial-identified external HDD from USER DETAIL without an official tag in HDD sheet
+                    stor_cat_id = cats.get("storage_devices") or cats.get("uncategorized")
+                    hdd_sub_id = journal.tracked_get_or_create_subcategory(
+                        conn, subcats, int(stor_cat_id), ref.get("subcategory_name") or "HDD"
+                    )
+                    hdd_specs = {"device_type": "External HDD"}
+                    if ref.get("capacity"):
+                        hdd_specs["capacity_or_size"] = ref["capacity"]
+                    new_rec = AssetRecord(
+                        asset_tag="",
+                        category_id=int(stor_cat_id),
+                        subcategory_id=hdd_sub_id,
+                        manufacturer=str(ref.get("manufacturer") or ""),
+                        model="",
+                        serial_number=str(ref["serial_number"]),
+                        status="Assigned" if emp_id else "Available",
+                        department_id=dept_id,
+                        location_id=loc_id,
+                        assigned_employee_id=emp_id,
+                        specs=hdd_specs,
+                        remarks=f"External HDD identified by serial number from {sp.sheet_name} row {ref['source_row']}",
+                        source_sheet=sp.sheet_name,
+                        source_row=ref["source_row"],
+                        is_tag_pending=True,
+                        completeness_status="Complete",
+                    )
+                    new_aid = journal.tracked_insert_asset(conn, assets_repo, new_rec, actor=f"AutoImport:{src.name}")
+                    imported_assets += 1
+                    new_assets_cnt += 1
+                    if emp_id:
+                        journal.tracked_insert_assignment(
+                            conn,
+                            new_aid,
+                            emp_id,
+                            dept_id,
+                            loc_id,
+                            f"Matched from {sp.sheet_name} row {ref['source_row']}",
+                        )
+                        matched_assignments += 1
+                        assignments_changed_cnt += 1
+                elif arow is not None:
                     aid = int(arow["id"])
                     if emp_id and arow["assigned_employee_id"] != emp_id:
                         journal.tracked_close_active_assignments(conn, aid, "Reassigned via USER DETAIL")

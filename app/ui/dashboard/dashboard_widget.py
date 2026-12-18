@@ -21,6 +21,11 @@ from PySide6.QtWidgets import (
 
 from app.services.dashboard_service import DashboardService
 from app.ui.widgets.charts import HorizontalBarChartWidget
+from app.ui.widgets.table_helpers import (
+    configure_asset_id_table,
+    install_asset_id_copy_menu,
+    resize_asset_id_columns,
+)
 
 
 class DashboardWidget(QWidget):
@@ -93,7 +98,6 @@ class DashboardWidget(QWidget):
             ("available_assets", "Available Assets", "#16a34a", ""),
             ("retired_assets", "Retired Assets", "#64748b", ""),
             ("lost_assets", "Lost Assets", "#dc2626", ""),
-            ("incomplete_assets", "Incomplete Records", "#eab308", "Incomplete"),
             ("needs_review_assets", "Needs Review", "#f97316", "Needs Review"),
             ("upcoming_warranties_count", "Expiring Warranties (60d)", "#7c3aed", ""),
         ]
@@ -162,7 +166,8 @@ class DashboardWidget(QWidget):
         rl.addWidget(QLabel("Recently Added Assets"))
         self._recent_tbl = QTableWidget(0, 5)
         self._recent_tbl.setHorizontalHeaderLabels(["Asset ID", "Category", "Manufacturer", "Model", "Status"])
-        self._recent_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        configure_asset_id_table(self._recent_tbl, id_columns=(0,), min_id_width=235, min_other_width=105)
+        install_asset_id_copy_menu(self._recent_tbl, id_column=0)
         self._recent_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._recent_tbl.setMinimumHeight(180)
         rl.addWidget(self._recent_tbl)
@@ -174,7 +179,8 @@ class DashboardWidget(QWidget):
         wl.addWidget(QLabel("Upcoming Warranty Expirations (Next 60 Days)"))
         self._war_tbl = QTableWidget(0, 5)
         self._war_tbl.setHorizontalHeaderLabels(["Asset ID", "Category", "Manufacturer", "Model", "Expiry Date"])
-        self._war_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        configure_asset_id_table(self._war_tbl, id_columns=(0,), min_id_width=235, min_other_width=105)
+        install_asset_id_copy_menu(self._war_tbl, id_column=0)
         self._war_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._war_tbl.setMinimumHeight(180)
         wl.addWidget(self._war_tbl)
@@ -264,6 +270,7 @@ class DashboardWidget(QWidget):
         for r, item in enumerate(recents):
             for c, val in enumerate([item["asset_tag"], item["category_name"], item["manufacturer"], item["model"], item["status"]]):
                 self._recent_tbl.setItem(r, c, QTableWidgetItem(str(val or "")))
+        resize_asset_id_columns(self._recent_tbl, id_columns=(0,), min_id_width=235, min_other_width=105)
 
         # Expiring warranties
         wars = data.get("upcoming_warranties", [])
@@ -271,3 +278,4 @@ class DashboardWidget(QWidget):
         for r, item in enumerate(wars):
             for c, val in enumerate([item["asset_tag"], item["category_name"], item["manufacturer"], item["model"], item["warranty_expiry_date"]]):
                 self._war_tbl.setItem(r, c, QTableWidgetItem(str(val or "")))
+        resize_asset_id_columns(self._war_tbl, id_columns=(0,), min_id_width=235, min_other_width=105)

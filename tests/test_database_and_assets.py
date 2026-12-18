@@ -118,3 +118,21 @@ def test_preference_persistence_and_saved_views(app_env):
     assert reloaded.get("theme") == "dark"
     assert reloaded.get("warranty_alert_days") == "45"
     assert reloaded.get_view("default", "all_assets") == {"hidden_columns": ["id", "updated_at"]}
+
+
+def test_department_delete_only_when_unused(app_env):
+    svc = app_env["service"]
+    unused_id = svc.org.upsert_department("Temp Dept", code="TMP")
+    used_id = svc.org.upsert_department("IT Dept", code="IT")
+    emp_id = svc.org.upsert_employee("Dept User", department_id=used_id)
+    comp = svc.assets.get_category_by_slug("computers")
+    svc.create_asset(AssetRecord(asset_tag="CPU-901", category_id=int(comp["id"]), department_id=used_id, assigned_employee_id=emp_id))
+
+    # Unused department deletes cleanly
+    svc.org.delete_department(unused_id)
+    assert all(int(d["id"]) != unused_id for d in svc.org.list_departments())
+
+    # Referenced department is protected against accidental deletion
+    with pytest.raises(ValueError, match="Cannot delete 'IT Dept'"):
+        svc.org.delete_department(used_id)
+    assert any(int(d["id"]) == used_id for d in svc.org.list_departments())
